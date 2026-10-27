@@ -38,7 +38,9 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from email.utils import make_msgid
 from pathlib import Path
+from urllib.parse import unquote
 
 from sqlalchemy import and_ as sa_and
 from sqlalchemy import func, select, update
@@ -54,7 +56,7 @@ from cbmail.db.models import (
     StopListRow,
     Unsubscribe,
 )
-from cbmail.domain import composer, tracking
+from cbmail.domain import composer, html_document, recipient_list, tracking
 from cbmail.domain.campaign import CampaignStatus, build_send_plan, clamp_batch_size, clamp_interval
 from cbmail.domain.emails import email_domain, normalize_email, parse_emails
 from cbmail.smtp.sender import (
@@ -101,6 +103,9 @@ RETRY_DELAY_MINUTES = 10
 # более быструю рассылку и предсказуемую нагрузку; при необходимости число
 # поднимается здесь, вместе с размером пула подключений.
 MAX_PARALLEL_MAILBOXES = 3
+
+# Как часто во время паузы между письмами проверять «Стоп» (секунды).
+STOP_POLL_SECONDS = 15
 
 
 class CampaignNotSendable(Exception):
@@ -232,9 +237,13 @@ def send_campaign(
             capped_by_limit = True
 
         # Тело письма собирается один раз на кампанию; для каждого получателя
-        # выполняется только подстановка адреса.
-        message = _compose(campaign)
-        attachments = _load_attachments(session, campaign)
+        # выполняется только подстановка адреса и имени.
+        message, inline_images = embed_local_images(_compose(campaign))
+        attachments = inline_images + _load_attachments(session, campaign)
+        # Карта «адрес → имя» для подстановки {{name}}. Берётся из того же поля
+        # получателей (формат «email, Имя»); адреса без имени получат запасное
+        # обращение при подстановке.
+        names = recipient_list.name_map(campaign.recipient_emails)
 
         _start(session, campaign, plan.total, plan.already_sent, now=now)
 
@@ -257,6 +266,7 @@ def send_campaign(
                 run_token=campaign.run_token,
                 pending=pending,
                 message=message,
+                names=names,
                 attachments=attachments,
                 interval=interval,
                 batch_size=batch_size,
@@ -727,6 +737,77 @@ def _compose(campaign: Campaign) -> composer.ComposedMessage:
         header=profile.message_header if profile else None,
         footer=profile.message_footer if profile else None,
         add_unsubscribe=True,
+        # Домен сервиса: относительные адреса картинок (/media/...) превращаются
+        # в полные, иначе у получателя на их месте пусто. Берём именно
+        # настроенный публичный адрес, а не запасной localhost из _base_url():
+        # приклеивать к картинке http://localhost хуже, чем оставить как есть.
+        images_base_url=get_settings().public_base_url or None,
+    )
+
+
+#: Картинка крупнее остаётся ссылкой: вложенная в каждое письмо, она раздула бы
+#: рассылку и подняла спам-оценку письма.
+INLINE_IMAGE_MAX_BYTES = 1_500_000
+
+
+def inline_images_enabled() -> bool:
+    """Вкладывать ли собственные картинки в письмо (см. настройку INLINE_IMAGES)."""
+    settings = get_settings()
+    mode = (settings.inline_images or "auto").strip().lower()
+    if mode == "always":
+        return True
+    if mode == "never":
+        return False
+    return not (settings.public_base_url or "").strip().lower().startswith("https://")
+
+
+def embed_local_images(
+    message: composer.ComposedMessage,
+) -> tuple[composer.ComposedMessage, list[Attachment]]:
+    """Вложить собственные картинки сервиса в письмо и сослаться на них через ``cid:``.
+
+    Нужно, пока сервис доступен только по IP: прокси картинок у Яндекса, Gmail и
+    Mail.ru на такой адрес не ходят, и получатель видит пустое место. Картинки
+    читаются один раз на кампанию; файлы, которых нет или которые слишком
+    велики, остаются обычной ссылкой.
+    """
+    if not message.html_body or not inline_images_enabled():
+        return message, []
+
+    settings = get_settings()
+    media_root = Path(settings.media_root).resolve()
+    media_url = settings.media_url or "/media/"
+    base = (settings.public_base_url or "").strip().rstrip("/")
+
+    mapping: dict[str, str] = {}
+    images: list[Attachment] = []
+    for src in html_document.local_image_sources(
+        message.html_body, media_url=media_url, base_url=base or None
+    ):
+        relative = src[len(base):] if base and src.startswith(base) else src
+        relative = unquote(relative[len(media_url):].split("?", 1)[0].split("#", 1)[0])
+        path = (media_root / relative).resolve()
+        if media_root not in path.parents:
+            continue
+        try:
+            content = path.read_bytes()
+        except OSError as exc:
+            logger.warning("Картинка письма %s недоступна: %s", path, exc)
+            continue
+        mime = _guess_mime(path.name)
+        if not mime.startswith("image/") or len(content) > INLINE_IMAGE_MAX_BYTES:
+            continue
+        content_id = make_msgid(domain="cbmail.local")[1:-1]
+        mapping[src] = f"cid:{content_id}"
+        images.append(
+            Attachment(filename=path.name, content=content, mime_type=mime, content_id=content_id)
+        )
+
+    if not mapping:
+        return message, []
+    return (
+        replace(message, html_body=html_document.replace_image_sources(message.html_body, mapping)),
+        images,
     )
 
 
@@ -875,6 +956,7 @@ def _run_sender(
     pending: queue.Queue[str],
     cancelled: threading.Event,
     message: composer.ComposedMessage,
+    names: dict[str, str],
     attachments: list[Attachment],
     interval: int,
     batch_size: int,
@@ -977,16 +1059,24 @@ def _run_sender(
 
             if interval > 0 and result.total_processed > 0:
                 _drop()
-                sleep(interval)
-                _heartbeat(session, campaign_id, now=now)
-                if _SHUTDOWN.is_set():
-                    cancelled.set()
-                    result.shutting_down = True
-                    return result
-                if _must_stop(session, campaign_id, run_token):
-                    cancelled.set()
-                    result.stopped_by_user = True
-                    return result
+                # Пауза кусками: «Стоп» и выкатка замечаются за секунды, а не
+                # через весь интервал. Раньше остановленная рассылка с паузой в
+                # десять минут столько же держала место воркера, и следующие
+                # кампании висели «Запланирована», хотя слать было некому.
+                waited = 0
+                while waited < interval:
+                    chunk = min(STOP_POLL_SECONDS, interval - waited)
+                    sleep(chunk)
+                    waited += chunk
+                    _heartbeat(session, campaign_id, now=now)
+                    if _SHUTDOWN.is_set():
+                        cancelled.set()
+                        result.shutting_down = True
+                        return result
+                    if cancelled.is_set() or _must_stop(session, campaign_id, run_token):
+                        cancelled.set()
+                        result.stopped_by_user = True
+                        return result
 
             if not _ensure_open():
                 # Сервер недоступен — необработанные адреса дошлём позже.
@@ -996,7 +1086,9 @@ def _run_sender(
                 return result
 
             unsub_url = composer.build_unsubscribe_url(base_url, email, scope=sender.scope_domain)
-            personalized = message.personalize(email, unsub_url)
+            personalized = message.personalize(
+                email, unsub_url, name=names.get(normalize_email(email))
+            )
             # Пиксель открытия и переходы по ссылкам. Встраиваются после
             # подстановок: иначе адрес получателя в ссылке отписки не попал бы
             # в письмо, а счётчики считали бы одно письмо на всех.
@@ -1019,6 +1111,9 @@ def _run_sender(
                     # «Отписаться» — без неё пользователи жмут «Спам»,
                     # что портит репутацию домена отправителя.
                     "List-Unsubscribe": f"<{unsub_url}>",
+                    # Отписка в один клик (RFC 8058): Gmail и Яндекс требуют её
+                    # от массовых отправителей, без неё растёт доля писем в спаме.
+                    "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
                 },
             )
 
@@ -1050,6 +1145,7 @@ def _dispatch(
     run_token: str | None,
     pending: queue.Queue[str],
     message: composer.ComposedMessage,
+    names: dict[str, str],
     attachments: list[Attachment],
     interval: int,
     batch_size: int,
@@ -1076,6 +1172,7 @@ def _dispatch(
                 pending=pending,
                 cancelled=cancelled,
                 message=message,
+                names=names,
                 attachments=attachments,
                 interval=interval,
                 batch_size=batch_size,
@@ -1100,6 +1197,7 @@ def _dispatch(
                     pending=pending,
                     cancelled=cancelled,
                     message=message,
+                    names=names,
                     attachments=attachments,
                     interval=interval,
                     batch_size=batch_size,
@@ -1198,9 +1296,10 @@ def _heartbeat(session: Session, campaign_id: int, *, now: Callable[[], datetime
 
 
 def _base_url() -> str:
-    import os
-
-    return os.environ.get("PUBLIC_BASE_URL", "").rstrip("/") or "http://localhost:8000"
+    # Тот же источник, что и у адресов картинок. Запасной http://localhost:8000
+    # убран: с ним при незаданном адресе все ссылки письма переписывались на
+    # переход через localhost, и у получателя не открывалась ни одна.
+    return (get_settings().public_base_url or "").strip().rstrip("/")
 
 
 # --- Обслуживание ------------------------------------------------------------
@@ -1371,17 +1470,19 @@ def send_test_email(session: Session, campaign: Campaign, recipient: str) -> Non
     credentials, from_email, _profile = _resolve_smtp(
         session, campaign, now=lambda: datetime.now(timezone.utc)
     )
-    message = _compose(campaign)
+    message, inline_images = embed_local_images(_compose(campaign))
+    names = recipient_list.name_map(campaign.recipient_emails)
     personalized = message.personalize(
         recipient,
         composer.build_unsubscribe_url(_base_url(), recipient, scope=email_domain(from_email)),
+        name=names.get(normalize_email(recipient)),
     )
     outgoing = OutgoingMessage(
         subject=f"[Проверка] {personalized.subject}",
         text_body=personalized.text_body,
         html_body=personalized.html_body,
         from_email=from_email,
-        attachments=_load_attachments(session, campaign),
+        attachments=inline_images + _load_attachments(session, campaign),
     )
     with SmtpSession(credentials) as smtp:
         smtp.send(outgoing, recipient)

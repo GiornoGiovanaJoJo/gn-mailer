@@ -455,6 +455,20 @@ def test_unsubscribe_invalid_email(client):
     assert resp.status_code == 400
 
 
+def test_one_click_unsubscribe_post(client):
+    # Почтовый сервис (Gmail, Яндекс) сам шлёт POST по ссылке из заголовка
+    # List-Unsubscribe — без сессии и CSRF-токена.
+    resp = client.post(
+        "/unsubscribe",
+        params={"e": "Buyer@Example.com", "d": "pmmarketing.ru"},
+        data={"List-Unsubscribe": "One-Click"},
+    )
+    assert resp.status_code == 200
+    # Повторная отписка через ссылку видит, что адрес уже отписан.
+    again = client.get("/unsubscribe", params={"e": "buyer@example.com", "d": "pmmarketing.ru"})
+    assert "уже отписаны" in again.text
+
+
 def test_campaign_form_shows_template_selector(client):
     _login(client)
     token = _csrf(client, "/templates/new")

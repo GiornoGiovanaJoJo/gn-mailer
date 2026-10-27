@@ -132,7 +132,7 @@ def inject(
 
     out = html
     if unsubscribe_url:
-        out = _UNSUBSCRIBE_PATTERN.sub(unsubscribe_url, out)
+        out = _UNSUBSCRIBE_PATTERN.sub(lambda _m: unsubscribe_url, out)
 
     base = (base_url or "").rstrip("/")
     if not base:

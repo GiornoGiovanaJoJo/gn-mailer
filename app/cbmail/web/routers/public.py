@@ -48,25 +48,47 @@ async def unsubscribe_query(
     return await _do_unsubscribe(unquote(e or ""), unquote(d or ""), request, db)
 
 
+@router.post("/unsubscribe")
+async def unsubscribe_one_click(
+    request: Request,
+    e: str = Query(default="", alias="e"),
+    d: str = Query(default="", alias="d"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Отписка в один клик (RFC 8058): почтовый сервис сам шлёт POST по ссылке.
+
+    Gmail и Яндекс показывают кнопку «Отписаться» рядом с отправителем и
+    требуют её от массовых рассылок. Ответ — простой текст: его читает не
+    человек, а сервер почтового сервиса.
+    """
+    email = normalize_email(unquote(e or ""))
+    if not is_valid_email(email):
+        return PlainTextResponse("Некорректный адрес", status_code=400)
+    await _store_unsubscribe(email, (unquote(d or "")).strip().lower(), db)
+    return PlainTextResponse("OK")
+
+
+async def _store_unsubscribe(email: str, scope: str, db: AsyncSession) -> bool:
+    """Записать отписку; True — адрес уже был отписан."""
+    existing = (
+        await db.execute(
+            select(Unsubscribe).where(Unsubscribe.email == email, Unsubscribe.scope == scope)
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return True
+    db.add(Unsubscribe(email=email, scope=scope))
+    await db.commit()
+    return False
+
+
 async def _do_unsubscribe(raw_email: str, raw_scope: str, request: Request, db: AsyncSession):
     email = normalize_email(raw_email)
     if not is_valid_email(email):
         return PlainTextResponse("Некорректный адрес", status_code=400)
 
     scope = (raw_scope or "").strip().lower()
-
-    existing = (
-        await db.execute(
-            select(Unsubscribe).where(
-                Unsubscribe.email == email, Unsubscribe.scope == scope
-            )
-        )
-    ).scalar_one_or_none()
-
-    already = existing is not None
-    if not already:
-        db.add(Unsubscribe(email=email, scope=scope))
-        await db.commit()
+    already = await _store_unsubscribe(email, scope, db)
 
     return render(
         request,

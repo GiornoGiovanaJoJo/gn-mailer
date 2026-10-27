@@ -46,6 +46,17 @@ class Settings(BaseSettings):
     media_url: str = "/media/"
     static_url: str = "/static/"
 
+    # --- Публичный адрес сервиса ---
+    # Полный внешний адрес (https://домен). По нему строятся абсолютные ссылки
+    # в письмах: отписка, трекинг и адреса картинок — относительный /media/...
+    # у получателя не открывается.
+    public_base_url: str = Field(default="", alias="PUBLIC_BASE_URL")
+    # Вкладывать ли собственные картинки в письмо (cid:) вместо ссылки на сервис.
+    # auto — вкладывать, пока у сервиса нет адреса https://: прокси картинок
+    # Яндекса и Gmail не ходят на голый IP с портом, и получатель видит пустоту.
+    # always / never — принудительно.
+    inline_images: str = Field(default="auto", alias="INLINE_IMAGES")
+
     # --- Лицензия ---
     license_file: Path | None = Field(default=None, alias="LICENSE_FILE")
 

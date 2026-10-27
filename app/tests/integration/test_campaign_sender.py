@@ -455,9 +455,37 @@ class TestIntervalPacing:
 
         campaign_sender.send_campaign(db, campaign.id, sleep=slept.append, now=_now)
 
-        # Пауза перед 2-м и 3-м письмом (перед первым — не нужна).
-        assert slept == [600, 600]
+        # Пауза перед 2-м и 3-м письмом (перед первым — не нужна). Спится она
+        # кусками, чтобы «Стоп» замечался сразу, но в сумме — ровно интервал.
+        assert sum(slept) == 1200
+        assert max(slept) <= campaign_sender.STOP_POLL_SECONDS
         assert smtp.sent == ["a@x.ru", "b@x.ru", "c@x.ru"]
+
+    @pytest.mark.regression
+    def test_stop_during_long_pause_is_noticed_without_waiting_it_out(
+        self, db: Session, make_campaign, smtp: FakeSmtp
+    ) -> None:
+        """«Стоп» посреди десятиминутной паузы срабатывает на ближайшей проверке.
+
+        Претензия: остановленная кампания висит, а следующие стоят
+        «Запланирована». Пауза спалась целиком, и всё это время рассылка
+        держала место воркера.
+        """
+        campaign = make_campaign(recipient_emails="a@x.ru, b@x.ru, c@x.ru", message_interval=600)
+        slept: list[float] = []
+
+        def sleep_and_stop(seconds: float) -> None:
+            slept.append(seconds)
+            if len(slept) == 1:
+                db.execute(
+                    update(Campaign).where(Campaign.id == campaign.id).values(status="cancelled")
+                )
+                db.commit()
+
+        campaign_sender.send_campaign(db, campaign.id, sleep=sleep_and_stop, now=_now)
+
+        assert smtp.sent == ["a@x.ru"]
+        assert slept == [campaign_sender.STOP_POLL_SECONDS]
 
     @pytest.mark.regression
     def test_paced_send_opens_fresh_connection_each_time(
@@ -501,7 +529,7 @@ class TestIntervalPacing:
         campaign_sender.send_campaign(db, campaign.id, sleep=slept.append, now=_now)
 
         # Обрыв на b не съедает паузу перед c: две паузы по 600 сек.
-        assert slept == [600, 600]
+        assert sum(slept) == 1200
         sent = db.execute(
             select(CampaignLog.email).where(
                 CampaignLog.campaign_id == campaign.id, CampaignLog.status == "sent"

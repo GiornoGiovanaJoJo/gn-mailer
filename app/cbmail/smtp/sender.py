@@ -134,6 +134,9 @@ class Attachment:
     filename: str
     content: bytes
     mime_type: str = "application/octet-stream"
+    #: Задан — это картинка, на которую HTML ссылается как ``cid:<content_id>``.
+    #: Она уходит внутри письма, а не отдельным вложением.
+    content_id: str | None = None
 
     @property
     def maintype(self) -> str:
@@ -171,8 +174,21 @@ class OutgoingMessage:
         message.set_content(self.text_body or "")
         if self.html_body:
             message.add_alternative(self.html_body, subtype="html")
+            html_part = message.get_body(preferencelist=("html",))
+            for image in self.attachments:
+                if image.content_id and html_part is not None:
+                    html_part.add_related(
+                        image.content,
+                        maintype=image.maintype,
+                        subtype=image.subtype,
+                        cid=f"<{image.content_id}>",
+                        filename=image.filename,
+                        disposition="inline",
+                    )
 
         for attachment in self.attachments:
+            if attachment.content_id:
+                continue
             message.add_attachment(
                 attachment.content,
                 maintype=attachment.maintype,

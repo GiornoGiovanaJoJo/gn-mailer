@@ -1,0 +1,293 @@
+"""Агент обновлений: подпись, адресат, срок, повтор, белый список.
+
+Агент выполняет на сервере рассыльщика то, что ему прислали по сети, поэтому
+проверки здесь — граница безопасности, а не удобство.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import tarfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from cbmail import fleet_agent as fa
+
+KEY = Ed25519PrivateKey.generate()
+PUB = KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+NODE = "node-42k"
+
+
+def sign(payload: dict, key: Ed25519PrivateKey = KEY) -> dict:
+    raw = json.dumps(payload, ensure_ascii=False)
+    return {"payload": raw, "signature": base64.b64encode(key.sign(raw.encode("utf-8"))).decode()}
+
+
+def job(**overrides) -> dict:
+    now = time.time()
+    data = {
+        "id": "j1",
+        "node_id": NODE,
+        "action": "diagnostics",
+        "params": {},
+        "nonce": "n" * 32,
+        "issued_at": now - 5,
+        "expires_at": now + 600,
+    }
+    data.update(overrides)
+    return data
+
+
+def verify(envelope: dict, seen: set[str] | None = None) -> fa.Job:
+    return fa.verify_job(envelope, public_key=PUB, node_id=NODE, seen_nonces=seen or set())
+
+
+class TestVerifyJob:
+    def test_valid_job_accepted(self) -> None:
+        assert verify(sign(job())).action == "diagnostics"
+
+    def test_iso_dates_accepted(self) -> None:
+        envelope = sign(job(issued_at="2026-11-27T20:00:00Z", expires_at="2026-11-27T20:30:00Z"))
+        accepted = fa.verify_job(
+            envelope,
+            public_key=PUB,
+            node_id=NODE,
+            seen_nonces=set(),
+            now=datetime(2026, 11, 27, 20, 1, tzinfo=timezone.utc).timestamp(),
+        )
+        assert accepted.id == "j1"
+
+    def test_tampered_payload_rejected(self) -> None:
+        envelope = sign(job())
+        envelope["payload"] = envelope["payload"].replace("diagnostics", "clean_path")
+        with pytest.raises(fa.JobRejected, match="подпись"):
+            verify(envelope)
+
+    def test_foreign_key_rejected(self) -> None:
+        with pytest.raises(fa.JobRejected, match="подпись"):
+            verify(sign(job(), Ed25519PrivateKey.generate()))
+
+    def test_missing_signature_rejected(self) -> None:
+        with pytest.raises(fa.JobRejected):
+            verify({"payload": json.dumps(job())})
+
+    def test_other_node_rejected(self) -> None:
+        with pytest.raises(fa.JobRejected, match="другому узлу"):
+            verify(sign(job(node_id="node-gn")))
+
+    def test_expired_rejected(self) -> None:
+        with pytest.raises(fa.JobRejected, match="истёк"):
+            verify(sign(job(issued_at=time.time() - 700, expires_at=time.time() - 1)))
+
+    def test_too_long_lifetime_rejected(self) -> None:
+        with pytest.raises(fa.JobRejected, match="неправдоподобный"):
+            verify(sign(job(expires_at=time.time() + 7 * 86400)))
+
+    def test_replay_rejected(self) -> None:
+        with pytest.raises(fa.JobRejected, match="повтор"):
+            verify(sign(job()), seen={"n" * 32})
+
+    @pytest.mark.parametrize("action", ["shell", "exec", "", None, "update; rm -rf /"])
+    def test_unknown_action_rejected(self, action) -> None:
+        with pytest.raises(fa.JobRejected, match="неизвестное действие"):
+            verify(sign(job(action=action)))
+
+
+class TestParams:
+    @pytest.mark.parametrize("ref", ["main", "v1.1.0", "release/2026-11", "a1b2c3d"])
+    def test_good_refs(self, ref: str) -> None:
+        assert fa.validate_ref(ref) == ref
+
+    @pytest.mark.parametrize("ref", ["--upload-pack=x", "main; reboot", "../etc", "", "a b", None, 5])
+    def test_bad_refs(self, ref) -> None:
+        with pytest.raises(fa.JobRejected):
+            fa.validate_ref(ref)
+
+    def test_clean_path_only_from_whitelist(self, tmp_path: Path) -> None:
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        allowed = [cache]
+        assert fa.resolve_clean_path(str(cache), allowed, tmp_path) == cache.resolve()
+        with pytest.raises(fa.JobRejected, match="FLEET_CLEAN_PATHS"):
+            fa.resolve_clean_path(str(tmp_path), allowed, tmp_path)
+        with pytest.raises(fa.JobRejected, match="FLEET_CLEAN_PATHS"):
+            fa.resolve_clean_path(str(cache / ".." / ".."), allowed, tmp_path)
+        with pytest.raises(fa.JobRejected):
+            fa.resolve_clean_path("", allowed, tmp_path)
+
+    def test_deploy_root_never_cleaned(self, tmp_path: Path) -> None:
+        with pytest.raises(fa.JobRejected, match="нельзя"):
+            fa.resolve_clean_path(str(tmp_path), [tmp_path], tmp_path)
+
+
+def _config(tmp_path: Path, **overrides) -> fa.AgentConfig:
+    env = {
+        "FLEET_ENABLED": "1",
+        "FLEET_URL": "https://crm.example",
+        "FLEET_TOKEN": "t",
+        "FLEET_PUBKEY": PUB.hex(),
+        "FLEET_NODE_ID": NODE,
+        "DEPLOY_PATH": str(tmp_path),
+        "FLEET_SERVICES": "web worker",
+        "FLEET_CLEAN_PATHS": str(tmp_path / "cache"),
+        "FLEET_DEPLOY_ITEMS": "app",
+    }
+    env.update(overrides)
+    return fa.AgentConfig.from_env(env)
+
+
+class FakeRunner:
+    def __init__(self, fail_on: str | None = None) -> None:
+        self.calls: list[tuple[str, ...]] = []
+        self.fail_on = fail_on
+
+    def __call__(self, args, cwd):
+        self.calls.append(tuple(args))
+        if self.fail_on and self.fail_on in args:
+            return 1, "ошибка"
+        return 0, ""
+
+
+class TestExecutor:
+    def test_config_disabled_by_default(self) -> None:
+        assert not fa.AgentConfig.from_env({}).enabled
+
+    def test_config_problems(self, tmp_path: Path) -> None:
+        assert _config(tmp_path).problems() == []
+        assert _config(tmp_path, FLEET_URL="http://crm.example").problems()
+
+    def test_clean_path_removes_contents_only(self, tmp_path: Path) -> None:
+        cache = tmp_path / "cache"
+        (cache / "sub").mkdir(parents=True)
+        (cache / "a.log").write_text("x" * 2048)
+        (cache / "sub" / "b").write_text("y")
+        outside = tmp_path / "keep.txt"
+        outside.write_text("важное")
+        if _can_symlink(tmp_path):
+            (cache / "link").symlink_to(outside)
+        executor = fa.Executor(_config(tmp_path), fa.AgentState(path=tmp_path / "s.json"), FakeRunner())
+        executor.execute(fa.Job("j", "clean_path", {"path": str(cache)}, "n" * 32, time.time() + 60))
+        assert cache.exists() and not any(cache.iterdir())
+        assert outside.read_text() == "важное"
+
+    def test_restart_uses_configured_services(self, tmp_path: Path) -> None:
+        runner = FakeRunner()
+        executor = fa.Executor(_config(tmp_path), fa.AgentState(path=tmp_path / "s.json"), runner, health=lambda: True)
+        executor.execute(fa.Job("j", "restart", {}, "n" * 32, time.time() + 60))
+        assert runner.calls == [("docker", "compose", "-f", "docker-compose.yaml", "restart", "web", "worker")]
+
+    def test_failed_update_rolls_back_archive(self, tmp_path: Path, monkeypatch) -> None:
+        (tmp_path / "app").mkdir()
+        (tmp_path / "app" / "code.py").write_text("старая версия")
+
+        def broken_fetch(self, ref):
+            (self.config.deploy_path / "app" / "code.py").write_text("новая версия")
+
+        monkeypatch.setattr(fa.Executor, "_fetch", broken_fetch)
+        health = iter([False, True])
+        state = fa.AgentState(path=tmp_path / ".fleet" / "state.json")
+        executor = fa.Executor(_config(tmp_path), state, FakeRunner(), health=lambda: next(health))
+        with pytest.raises(RuntimeError, match="прежнюю версию"):
+            executor.execute(fa.Job("j", "update", {"ref": "v1.1.0"}, "n" * 32, time.time() + 60))
+        assert (tmp_path / "app" / "code.py").read_text() == "старая версия"
+
+    def test_successful_update_allows_rollback(self, tmp_path: Path, monkeypatch) -> None:
+        (tmp_path / "app").mkdir()
+        (tmp_path / "app" / "code.py").write_text("1.0")
+        monkeypatch.setattr(
+            fa.Executor, "_fetch", lambda self, ref: (self.config.deploy_path / "app" / "code.py").write_text("1.1")
+        )
+        state = fa.AgentState(path=tmp_path / ".fleet" / "state.json")
+        cfg = _config(tmp_path)
+        fa.Executor(cfg, state, FakeRunner(), health=lambda: True).execute(
+            fa.Job("j", "update", {"ref": "v1.1.0"}, "n" * 32, time.time() + 60)
+        )
+        assert (tmp_path / "app" / "code.py").read_text() == "1.1"
+        assert state.current == "v1.1.0" and state.previous.startswith("archive:")
+        fa.Executor(cfg, state, FakeRunner(), health=lambda: True).execute(
+            fa.Job("j2", "rollback", {}, "m" * 32, time.time() + 60)
+        )
+        assert (tmp_path / "app" / "code.py").read_text() == "1.0"
+
+    def test_rollback_without_previous_fails(self, tmp_path: Path) -> None:
+        executor = fa.Executor(_config(tmp_path), fa.AgentState(path=tmp_path / "s.json"), FakeRunner())
+        with pytest.raises(RuntimeError, match="некуда"):
+            executor.execute(fa.Job("j", "rollback", {}, "n" * 32, time.time() + 60))
+
+
+def _can_symlink(tmp_path: Path) -> bool:
+    probe = tmp_path / "_probe"
+    try:
+        probe.symlink_to(tmp_path)
+    except OSError:
+        return False
+    probe.unlink()
+    return True
+
+
+def test_extract_skips_traversal_and_secrets(tmp_path: Path) -> None:
+    archive = tmp_path / "r.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        for name, data in [
+            ("repo-abc/app/ok.py", b"ok"),
+            ("repo-abc/app/../../evil.py", b"evil"),
+            ("repo-abc/app/.env", b"SECRET=1"),
+            ("repo-abc/other/x.py", b"x"),
+        ]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    dest = tmp_path / "deploy"
+    dest.mkdir()
+    fa._extract(archive, dest, ["app"], strip_root=True)
+    assert (dest / "app" / "ok.py").read_bytes() == b"ok"
+    assert not (tmp_path / "evil.py").exists()
+    assert not (dest / "app" / ".env").exists()
+    assert not (dest / "other").exists()
+
+
+def test_poll_reports_rejected_job(tmp_path: Path) -> None:
+    sent: list[tuple[str, dict]] = []
+
+    def post(config, path, body):
+        sent.append((path, body))
+        if path.endswith("/poll"):
+            return {"jobs": [sign(job(action="shell", id="bad"))]}
+        return {}
+
+    state = fa.AgentState(path=tmp_path / "s.json")
+    assert fa.poll_once(_config(tmp_path), state, post=post) == 1
+    report = sent[-1][1]
+    assert sent[-1][0] == "/api/mailer-fleet/agent/report"
+    assert report["job_id"] == "bad" and report["status"] == "rejected"
+    assert "неизвестное действие" in report["log"]
+
+
+def test_signature_from_gravity_is_accepted() -> None:
+    """Подпись, которую ставит Gravity (Node crypto), проверяется здесь байт в байт.
+
+    Тот же пример — в server/tests/mailer-fleet.test.ts в gravity-rpa-crm.
+    """
+    payload = (
+        '{"id":"job1","node_id":"node1","action":"restart","params":{},'
+        '"nonce":"0123456789abcdef0123456789abcdef","issued_at":1795896000,"expires_at":1795897800}'
+    )
+    envelope = {
+        "payload": payload,
+        "signature": "hY3+GGMGnSngWzfWipFpjfjZoJuMEpfziEkJuu3LHVAlBXsakI+28UOhsUXOsEnOjTKNEYt1ZwvO72q4kOQcCA==",
+    }
+    accepted = fa.verify_job(
+        envelope,
+        public_key=bytes.fromhex("03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"),
+        node_id="node1",
+        seen_nonces=set(),
+        now=1795896060,
+    )
+    assert accepted.action == "restart"

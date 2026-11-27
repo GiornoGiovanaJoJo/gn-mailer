@@ -98,3 +98,41 @@ services:
       # Тот же профиль: beat здесь, и поднимать его рядом с живым Django нельзя
       # по той же причине — кампании ушли бы дважды.
       - worker
+
+  # Агент обновлений из Gravity RPA (см. app/docs/FLEET.md). Выключен: профиль
+  # fleet обычным деплоем не поднимается, а без FLEET_ENABLED=1 агент сразу
+  # выходит. Включение — заполнить FLEET_* в .env и выполнить
+  #   docker compose -f docker-compose.cbmail.yaml --profile fleet up -d fleet-agent
+  #
+  # Каталог деплоя монтируется по тому же пути, что на хосте: compose внутри
+  # контейнера передаёт пути томов хостовому демону, и они должны совпадать.
+  # Секреты приложения агенту не передаются — только переменные FLEET_*.
+  fleet-agent:
+    build:
+      context: .
+      dockerfile: _config/fleet/Dockerfile
+    image: cbmail-fleet-agent:latest
+    container_name: cbmail-fleet-agent
+    environment:
+      FLEET_ENABLED: ${FLEET_ENABLED:-0}
+      FLEET_URL: ${FLEET_URL:-}
+      FLEET_TOKEN: ${FLEET_TOKEN:-}
+      FLEET_PUBKEY: ${FLEET_PUBKEY:-}
+      FLEET_NODE_ID: ${FLEET_NODE_ID:-}
+      FLEET_CLEAN_PATHS: ${FLEET_CLEAN_PATHS:-}
+      FLEET_REPO: ${FLEET_REPO:-}
+      FLEET_GITHUB_TOKEN: ${FLEET_GITHUB_TOKEN:-}
+      DEPLOY_PATH: ${FLEET_DEPLOY_PATH:-C:/Program Files/Git/opt/emails-code}
+      FLEET_COMPOSE_FILE: docker-compose.cbmail.yaml
+      FLEET_SERVICES: "cbmail-web cbmail-worker cbmail-scheduler"
+      FLEET_HEALTH_URL: http://127.0.0.1:8002/health
+      FLEET_DEPLOY_ITEMS: "app _config docker-compose.cbmail.yaml"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${FLEET_DEPLOY_PATH:-C:/Program Files/Git/opt/emails-code}:${FLEET_DEPLOY_PATH:-C:/Program Files/Git/opt/emails-code}
+    working_dir: ${FLEET_DEPLOY_PATH:-C:/Program Files/Git/opt/emails-code}
+    # Сеть хоста: агенту нужен /health сервиса на 127.0.0.1 и выход к Gravity.
+    network_mode: host
+    restart: unless-stopped
+    profiles:
+      - fleet

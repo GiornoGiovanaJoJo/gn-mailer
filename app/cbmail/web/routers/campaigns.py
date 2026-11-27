@@ -30,7 +30,13 @@ from cbmail.db.models import (
     SmtpProfile,
 )
 from cbmail.domain import composer, recipient_list
-from cbmail.domain.campaign import CampaignStatus, clamp_batch_size, clamp_interval
+from cbmail.domain.campaign import (
+    CampaignStatus,
+    RepeatRule,
+    clamp_batch_size,
+    clamp_interval,
+    parse_repeat_rule,
+)
 from cbmail.domain.emails import (
     is_valid_email,
     join_emails,
@@ -280,6 +286,8 @@ async def create_campaign(
     from_email: str = Form(""),
     from_name: str = Form(""),
     scheduled_time: str = Form(""),
+    repeat_rule: str = Form("none"),
+    repeat_until: str = Form(""),
     intent: str = Form("draft"),
     attachments: list[UploadFile] = File(default=[]),
     recipients_file: UploadFile | None = File(default=None),
@@ -297,6 +305,15 @@ async def create_campaign(
     # send_now не требует даты; schedule — требует
     if intent == "schedule" and scheduled is None:
         error = error or "Для планирования укажите корректные дату и время."
+
+    repeat = parse_repeat_rule(repeat_rule)
+    until = _parse_schedule(repeat_until)
+    # Периодическая рассылка без даты первого запуска невозможна: от неё
+    # отсчитываются все повторы.
+    if repeat is not RepeatRule.NONE and scheduled is None:
+        error = error or "Для периодической рассылки укажите дату и время первой отправки."
+    if until is not None and scheduled is not None and until < scheduled:
+        error = error or "Дата окончания повторов раньше первой отправки."
 
     if error:
         profiles = await _user_profiles(db, user)
@@ -332,6 +349,11 @@ async def create_campaign(
         from_email=from_email.strip() or None,
         from_name=from_name.strip() or None,
         scheduled_time=scheduled,
+        repeat_rule=repeat.value,
+        # Дата первого запуска. От неё берётся число месяца для ежемесячного
+        # правила, поэтому её нельзя подменять сдвигающимся scheduled_time.
+        repeat_start_at=scheduled if repeat is not RepeatRule.NONE else None,
+        repeat_until=until,
         status=status,
         total_recipients=len(valid),
         user_id=user.id,
@@ -394,7 +416,10 @@ async def campaign_detail(
         body=campaign.message,
         header=profile.message_header if profile else None,
         footer=profile.message_footer if profile else None,
-        add_unsubscribe=True,
+        # Ровно так же, как при отправке (см. campaign_sender._compose): в
+        # закрытом контуре футера отписки нет, и предпросмотр не должен
+        # показывать то, чего в письме не будет.
+        add_unsubscribe=get_settings().tracking_allowed,
     ).personalize("example@mail.ru", "#", name="Иван")
     return render(
         request,
@@ -463,6 +488,8 @@ async def update_campaign(
     from_email: str = Form(""),
     from_name: str = Form(""),
     scheduled_time: str = Form(""),
+    repeat_rule: str = Form("none"),
+    repeat_until: str = Form(""),
     intent: str = Form("draft"),
     attachments: list[UploadFile] = File(default=[]),
     recipients_file: UploadFile | None = File(default=None),
@@ -482,6 +509,14 @@ async def update_campaign(
     scheduled = _parse_schedule(scheduled_time)
     if intent == "schedule" and scheduled is None:
         error = error or "Для планирования укажите корректные дату и время."
+
+    repeat = parse_repeat_rule(repeat_rule)
+    until = _parse_schedule(repeat_until)
+    if repeat is not RepeatRule.NONE and scheduled is None:
+        error = error or "Для периодической рассылки укажите дату и время первой отправки."
+    if until is not None and scheduled is not None and until < scheduled:
+        error = error or "Дата окончания повторов раньше первой отправки."
+
     if error:
         profiles = await _user_profiles(db, user)
         return render(
@@ -510,6 +545,15 @@ async def update_campaign(
     campaign.from_email = from_email.strip() or None
     campaign.from_name = from_name.strip() or None
     campaign.scheduled_time = scheduled
+    campaign.repeat_rule = repeat.value
+    campaign.repeat_until = until
+    if repeat is RepeatRule.NONE:
+        campaign.repeat_start_at = None
+    elif campaign.repeat_start_at is None or campaign.repeat_cycle == 0:
+        # Пока рассылка ни разу не ушла, правка времени меняет и точку отсчёта.
+        # После первого прохода — нет: иначе число месяца у ежемесячной
+        # рассылки съезжало бы при любом редактировании карточки.
+        campaign.repeat_start_at = scheduled
     campaign.total_recipients = len(valid)
     if intent == "schedule":
         campaign.status = CampaignStatus.SCHEDULED.value

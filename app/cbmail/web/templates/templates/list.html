@@ -31,7 +31,12 @@
           {% for t in page.items %}
             <tr>
               <td><span class="badge bg-label-secondary">{{ t.id }}</span></td>
-              <td class="fw-medium"><i class="bx bx-file-blank me-1 text-body-secondary"></i>{{ t.name or 'Без названия' }}</td>
+              <td class="fw-medium">
+                <i class="bx bx-file-blank me-1 text-body-secondary"></i>{{ t.name or 'Без названия' }}
+                {% if t.scope == 'user' %}
+                <span class="badge bg-label-secondary ms-1" title="Виден только вам">Личный</span>
+                {% endif %}
+              </td>
               <td class="text-body-secondary small">{{ t.created_at.strftime('%d.%m.%Y %H:%M') if t.created_at else '—' }}</td>
               <td class="text-body-secondary small">{{ t.updated_at.strftime('%d.%m.%Y %H:%M') if t.updated_at else '—' }}</td>
               <td class="text-end">

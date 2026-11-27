@@ -1,0 +1,126 @@
+{% extends "base_sneat.html" %}
+{% block title %}Сроки ответа{% endblock %}
+{% block content %}
+<div class="col-12">
+  <div class="row">
+    <!-- Новое правило -->
+    <div class="col-lg-4">
+      <div class="card mb-4">
+        <div class="card-header">
+          <h5 class="card-title mb-0"><i class="bx bx-plus-circle me-2 text-primary"></i>Новое правило</h5>
+        </div>
+        <div class="card-body">
+          <form method="post" action="/correspondence/rules">
+            {{ csrf_input(request)|safe }}
+            <div class="mb-3">
+              <label class="form-label" for="r_hours">Срок ответа, часов</label>
+              <input type="number" id="r_hours" name="hours" class="form-control" min="1" value="48" required>
+              <div class="form-text">Отсчитывается от момента отправки письма.</div>
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="r_priority">Приоритет</label>
+              <input type="number" id="r_priority" name="priority" class="form-control" value="100">
+              <div class="form-text">Меньше — выше. Срок ставит первое подошедшее правило, поэтому частные правила держите над общими.</div>
+            </div>
+
+            <hr>
+            <p class="text-body-secondary small">Условия. Пустое поле значит «не важно»; заполненные должны совпасть все сразу.</p>
+
+            <div class="mb-3">
+              <label class="form-label" for="r_domain">Домен получателя</label>
+              <input type="text" id="r_domain" name="recipient_domain" class="form-control" placeholder="eis.gov.ru" autocomplete="off">
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="r_subject">В теме письма есть</label>
+              <input type="text" id="r_subject" name="subject_contains" class="form-control" placeholder="запрос цен" autocomplete="off">
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="r_type">Тип письма</label>
+              <input type="text" id="r_type" name="message_type" class="form-control" placeholder="закупка" autocomplete="off">
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="r_comment">Пояснение</label>
+              <input type="text" id="r_comment" name="comment" class="form-control" placeholder="Зачем это правило" autocomplete="off">
+            </div>
+            <button type="submit" class="btn btn-primary w-100"><i class="bx bx-plus me-1"></i>Добавить</button>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <!-- Список правил -->
+    <div class="col-lg-8">
+      <div class="card">
+        <div class="card-header py-3">
+          <h5 class="mb-0"><i class="bx bx-time-five me-2 text-primary"></i>Сроки ответа</h5>
+          <small class="text-body-secondary">
+            Правила применяются при отправке письма сверху вниз: срок ставит первое подошедшее.
+            Когда срок истекает или оказывается нарушен, на ящик отправителя уходит уведомление.
+          </small>
+        </div>
+        <div class="card-body">
+          {% if rules %}
+          <div class="table-responsive">
+            <table class="table table-hover align-middle">
+              <thead class="table-light">
+                <tr>
+                  <th>Приоритет</th><th>Срок</th><th>Условия</th><th>Состояние</th><th></th>
+                </tr>
+              </thead>
+              <tbody>
+              {% for rule in rules %}
+                <tr {% if not rule.enabled %}class="text-body-secondary"{% endif %}>
+                  <td>{{ rule.priority }}</td>
+                  <td class="fw-medium">{{ rule.hours }} ч</td>
+                  <td>
+                    {% if rule.recipient_domain %}<div class="small">домен получателя: <code>{{ rule.recipient_domain }}</code></div>{% endif %}
+                    {% if rule.subject_contains %}<div class="small">в теме: «{{ rule.subject_contains }}»</div>{% endif %}
+                    {% if rule.message_type %}<div class="small">тип: {{ rule.message_type }}</div>{% endif %}
+                    {% if not (rule.recipient_domain or rule.subject_contains or rule.message_type) %}
+                    <span class="badge bg-label-secondary">любое письмо</span>
+                    {% endif %}
+                    {% if rule.comment %}<div class="text-body-secondary small mt-1">{{ rule.comment }}</div>{% endif %}
+                  </td>
+                  <td>
+                    {% if rule.enabled %}<span class="badge bg-label-success">Действует</span>
+                    {% else %}<span class="badge bg-label-secondary">Выключено</span>{% endif %}
+                  </td>
+                  <td class="text-end text-nowrap">
+                    <form method="post" action="/correspondence/rules" class="d-inline">
+                      {{ csrf_input(request)|safe }}
+                      <input type="hidden" name="action" value="toggle">
+                      <input type="hidden" name="rule_id" value="{{ rule.id }}">
+                      <button type="submit" class="btn btn-icon btn-sm btn-label-secondary"
+                              title="{{ 'Выключить' if rule.enabled else 'Включить' }}"
+                              aria-label="{{ 'Выключить правило' if rule.enabled else 'Включить правило' }}">
+                        <i class="bx {{ 'bx-pause' if rule.enabled else 'bx-play' }}"></i>
+                      </button>
+                    </form>
+                    <form method="post" action="/correspondence/rules" class="d-inline"
+                          onsubmit="return confirm('Удалить правило? Уже назначенные сроки останутся, новые письма его не получат.');">
+                      {{ csrf_input(request)|safe }}
+                      <input type="hidden" name="action" value="delete">
+                      <input type="hidden" name="rule_id" value="{{ rule.id }}">
+                      <button type="submit" class="btn btn-icon btn-sm btn-label-danger" title="Удалить" aria-label="Удалить правило">
+                        <i class="bx bx-trash"></i>
+                      </button>
+                    </form>
+                  </td>
+                </tr>
+              {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          {% else %}
+          <div class="text-center py-5">
+            <i class="bx bx-time-five" style="font-size:56px;color:#c7c3e0"></i>
+            <h6 class="mt-3">Правил пока нет</h6>
+            <p class="text-body-secondary">Пока правил нет, срок ответа письмам автоматически не назначается.</p>
+          </div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

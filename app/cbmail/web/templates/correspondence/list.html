@@ -1,0 +1,96 @@
+{% extends "base_sneat.html" %}
+{% block title %}Корреспонденция{% endblock %}
+{% block content %}
+<div class="col-12">
+  <div class="card shadow-sm">
+    <div class="card-header py-3 d-flex justify-content-between align-items-center">
+      <div>
+        <h5 class="mb-0"><i class="bx bx-archive me-2 text-primary"></i>Корреспонденция</h5>
+        <small class="text-body-secondary">Нумерация и трекинг писем, сроки ответа</small>
+      </div>
+      <div class="d-flex gap-2">
+        <a href="/correspondence/contacts" class="btn btn-sm btn-label-primary">
+          <i class="bx bx-buildings me-1"></i>Контрагенты
+        </a>
+        <a href="/correspondence/rules" class="btn btn-sm btn-label-primary">
+          <i class="bx bx-time-five me-1"></i>Сроки ответа
+        </a>
+      </div>
+    </div>
+    <div class="card-body">
+      {# Поиск письма по номеру (ТЗ 2.3) #}
+      <form method="get" action="/correspondence/" class="mb-3">
+        {% if active_status %}<input type="hidden" name="status" value="{{ active_status }}">{% endif %}
+        <div class="input-group">
+          <input type="search" name="q" class="form-control" value="{{ query or '' }}"
+                 placeholder="Регистрационный номер, токен, тема или адрес"
+                 aria-label="Поиск по корреспонденции">
+          <button type="submit" class="btn btn-primary"><i class="bx bx-search me-1"></i>Найти</button>
+          {% if query %}
+          <a href="/correspondence/{% if active_status %}?status={{ active_status }}{% endif %}"
+             class="btn btn-outline-secondary">Сбросить</a>
+          {% endif %}
+        </div>
+      </form>
+
+      {# Плашки-фильтры по статусу срока ответа #}
+      <div class="mb-3 d-flex flex-wrap gap-2">
+        <a href="/correspondence/{% if query %}?q={{ query|urlencode }}{% endif %}"
+           class="btn btn-sm {{ 'btn-primary' if not active_status else 'btn-outline-secondary' }}">Все</a>
+        {% for value, label in [('ожидается','Ожидается'),('просрочен','Просрочен'),('получен','Получен')] %}
+        <a href="/correspondence/?status={{ value }}{% if query %}&q={{ query|urlencode }}{% endif %}"
+           class="btn btn-sm {{ 'btn-primary' if active_status == value else 'btn-outline-secondary' }}">
+          {{ label }} <span class="badge bg-label-secondary">{{ counts.get(value, 0) }}</span>
+        </a>
+        {% endfor %}
+      </div>
+
+      {% if page.items %}
+      <div class="table-responsive">
+        <table class="table table-hover align-middle">
+          <thead class="table-light">
+            <tr>
+              <th>Рег. номер</th><th>Напр.</th><th>Тема</th><th>Контрагент</th>
+              <th>Срок ответа</th><th>Создано</th>
+            </tr>
+          </thead>
+          <tbody>
+          {% for c in page.items %}
+            <tr>
+              <td><a href="/correspondence/{{ c.id }}" class="fw-medium text-body">{{ c.reg_number }}</a></td>
+              <td><span class="badge bg-label-{{ 'info' if c.direction == 'ИСХ' else 'secondary' }}">{{ c.direction }}</span></td>
+              <td>
+                <div class="text-truncate" style="max-width:320px">{{ c.subject or '—' }}</div>
+                <div class="text-body-secondary small">{{ c.to_email or c.from_email or '' }}</div>
+              </td>
+              <td class="text-body-secondary">{{ c.contact_card_id or '—' }}</td>
+              <td>
+                {% if c.deadline_status == 'получен' %}<span class="badge bg-label-success">Получен</span>
+                {% elif c.deadline_status == 'просрочен' %}<span class="badge bg-label-danger">Просрочен</span>
+                {% elif c.deadline_status == 'ожидается' %}<span class="badge bg-label-warning">Ожидается</span>
+                {% else %}<span class="text-body-secondary small">—</span>{% endif %}
+                {% if c.deadline_at %}<div class="text-body-secondary small">{{ c.deadline_at.strftime('%d.%m.%Y %H:%M') }}</div>{% endif %}
+              </td>
+              <td class="text-body-secondary">{{ c.created_at.strftime('%d.%m.%Y %H:%M') if c.created_at else '' }}</td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% include '_pagination.html' %}
+      {% else %}
+      <div class="text-center py-5">
+        <i class="bx bx-archive" style="font-size:56px;color:#c7c3e0"></i>
+        {% if query %}
+        <h6 class="mt-3">Ничего не нашлось</h6>
+        <p class="text-body-secondary">По запросу «{{ query }}» писем нет. Проверьте номер или попробуйте часть темы.</p>
+        {% else %}
+        <h6 class="mt-3">Корреспонденции пока нет</h6>
+        <p class="text-body-secondary">Письма появятся здесь после отправки с включённой канцелярией.</p>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+  </div>
+</div>
+{% endblock %}

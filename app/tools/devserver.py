@@ -10,14 +10,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-STATIC = REPO / "src" / "_static"
-MEDIA = REPO / "src" / "_media"
+STATIC = REPO / "_static"
+MEDIA = REPO / "_media"
 
 os.environ.setdefault("DJANGO_SECRET_KEY", "dev-secret")
 os.environ.setdefault("POSTGRES_DB", "dev")
@@ -25,6 +26,13 @@ os.environ.setdefault("POSTGRES_USER", "dev")
 os.environ.setdefault("POSTGRES_PASSWORD", "dev")
 os.environ["STATIC_ROOT"] = str(STATIC)
 os.environ["MEDIA_ROOT"] = str(MEDIA)
+# Стенд показывает сборку НИИПП целиком: раздел «Корреспонденция» и поведение
+# внутри периметра. Без этого локально был бы виден обычный рассыльщик, а
+# смотреть нужно именно то, что поедет Заказчику.
+os.environ.setdefault("CORRESPONDENCE_ENABLED", "1")
+os.environ.setdefault("CORRESPONDENCE_PREFIX", "NIIPP")
+os.environ.setdefault("CLOSED_PERIMETER", "1")
+os.environ.setdefault("PUBLIC_BASE_URL", "http://127.0.0.1:8011")
 
 from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -34,6 +42,10 @@ from cbmail.core.security import hash_password
 from cbmail.db.models import (
     Base,
     Campaign,
+    ContactCard,
+    Correspondence,
+    CorrespondenceEvent,
+    DeadlineRuleRow,
     Message,
     MessageTemplate,
     Profile,
@@ -99,8 +111,93 @@ def _seed() -> None:
                     message_type="incoming", self_field=False),
         ])
         s.add(StopListRow(list="unsub1@example.com, unsub2@example.com"))
+        _seed_correspondence(s, now)
         s.commit()
     engine.dispose()
+
+
+def _seed_correspondence(s: OrmSession, now: datetime) -> None:
+    """Демо-данные канцелярии: по письму на каждый статус срока и цепочка «ответ».
+
+    Нужны, чтобы раздел можно было посмотреть глазами сразу после запуска, а не
+    после ручной отправки писем: статусы, цепочка переписки и журнал событий
+    иначе не на чем увидеть.
+    """
+    s.add_all([
+        ContactCard(card_id="K-1", title="ООО «Ромашка»", email="ivan@romashka.ru",
+                    domain="romashka.ru"),
+        ContactCard(card_id="K-2", title="АО «Василёк»", email=None, domain="vasilek.ru"),
+    ])
+    s.add_all([
+        DeadlineRuleRow(hours=4, priority=10, recipient_domain="eis.gov.ru",
+                        comment="Запросы в ЕИС — срочные"),
+        DeadlineRuleRow(hours=48, priority=100, comment="Общий срок по умолчанию"),
+    ])
+
+    _letter(s, 1, "Запрос цен на комплектующие", "ivan@romashka.ru", now,
+            deadline=now + timedelta(hours=30), status="ожидается", card="K-1")
+    overdue = _letter(s, 2, "Повторный запрос документов", "zakaz@eis.gov.ru", now,
+                      deadline=now - timedelta(hours=6), status="просрочен",
+                      created=now - timedelta(days=2))
+    answered = _letter(s, 3, "Согласование спецификации", "new@vasilek.ru", now,
+                       deadline=now + timedelta(hours=10), status="получен", card="K-2",
+                       created=now - timedelta(days=1), replied=now - timedelta(hours=3))
+    s.flush()
+
+    # Входящий ответ на третье письмо — чтобы работал переход по цепочке.
+    reply = Correspondence(
+        direction="ВХ", reg_number="ВХ-2026-000001",
+        tracking_id="NIIPP-20261021-replydemo", year=now.year, sequence=1,
+        subject="Re: Согласование спецификации", from_email="new@vasilek.ru",
+        to_email="info@niipp.ru", contact_card_id="K-2",
+        in_reply_to_tracking_id=answered.tracking_id,
+        source_message_id="<demo-reply@vasilek.ru>",
+        created_at=now - timedelta(hours=3),
+    )
+    s.add(reply)
+    s.flush()
+
+    s.add_all([
+        CorrespondenceEvent(correspondence_id=overdue.id, tracking_id=overdue.tracking_id,
+                            type="deadline_breached", at=now - timedelta(hours=6),
+                            payload=json.dumps({"deadline_at": overdue.deadline_at.isoformat()})),
+        CorrespondenceEvent(correspondence_id=overdue.id, tracking_id=overdue.tracking_id,
+                            type="notified", actor="system", at=now - timedelta(hours=5),
+                            payload=json.dumps({"to": "info@niipp.ru"})),
+        CorrespondenceEvent(correspondence_id=answered.id, tracking_id=answered.tracking_id,
+                            type="reply_linked", actor="imap", at=now - timedelta(hours=3),
+                            payload=json.dumps({"from_email": "new@vasilek.ru", "late": False})),
+        CorrespondenceEvent(correspondence_id=reply.id, tracking_id=reply.tracking_id,
+                            type="registered", actor="imap", at=now - timedelta(hours=3),
+                            payload=json.dumps({"reg_number": "ВХ-2026-000001"})),
+    ])
+
+
+def _letter(s: OrmSession, seq: int, subject: str, to_email: str, now: datetime, *,
+            deadline: datetime, status: str, card: str | None = None,
+            created: datetime | None = None, replied: datetime | None = None) -> Correspondence:
+    created = created or now
+    record = Correspondence(
+        direction="ИСХ", reg_number=f"ИСХ-{now.year}-{seq:06d}",
+        tracking_id=f"NIIPP-20261021-demo{seq:04d}", year=now.year, sequence=seq,
+        subject=subject, from_email="info@niipp.ru", to_email=to_email,
+        contact_card_id=card, deadline_at=deadline, deadline_status=status,
+        replied_at=replied, created_at=created,
+    )
+    s.add(record)
+    s.flush()
+    s.add_all([
+        CorrespondenceEvent(correspondence_id=record.id, tracking_id=record.tracking_id,
+                            type="registered", actor="admin", at=created,
+                            payload=json.dumps({"reg_number": record.reg_number})),
+        CorrespondenceEvent(correspondence_id=record.id, tracking_id=record.tracking_id,
+                            type="sent", at=created,
+                            payload=json.dumps({"to": to_email})),
+        CorrespondenceEvent(correspondence_id=record.id, tracking_id=record.tracking_id,
+                            type="deadline_set", at=created,
+                            payload=json.dumps({"deadline_at": deadline.isoformat()})),
+    ])
+    return record
 
 
 def build_app():

@@ -241,6 +241,16 @@ class SmtpProfile(Base):
     check_count: Mapped[int] = mapped_column(Integer, default=0)
     success_count: Mapped[int] = mapped_column(Integer, default=0)
     failure_count: Mapped[int] = mapped_column(Integer, default=0)
+    #: Отпечаток пароля, который сюда записало окружение (CBMAIL_SMTP_*).
+    #:
+    #: По нему видно, правил ли пароль человек. Совпадает с текущим — значит
+    #: профилем по-прежнему управляет .env, и новое значение оттуда можно
+    #: применить. Не совпадает — пароль поменяли в интерфейсе, и переписывать
+    #: его выкаткой нельзя.
+    #:
+    #: Хранится хеш, а не пароль: пароль в этой таблице и так лежит открытым,
+    #: но заводить ему вторую копию незачем.
+    env_password_hash: Mapped[str | None] = mapped_column(String(64))
 
     user: Mapped[Profile] = relationship(back_populates="smtp_profiles")
     project: Mapped[MailProject | None] = relationship(lazy="joined")
@@ -317,12 +327,31 @@ class Unsubscribe(Base):
 
 
 class MessageTemplate(Base):
+    """Шаблон письма (``mail_messagetemplates``).
+
+    ТЗ 2.5 требует два уровня видимости: личные шаблоны сотрудника и общие,
+    доступные всей организации. В Django-схеме владельца не было — шаблоны были
+    общими поголовно; ``owner_id`` и ``scope`` добавлены аддитивно, и пустой
+    ``owner_id`` по-прежнему означает общий шаблон, так что уже заведённые
+    шаблоны остаются видны всем.
+    """
+
     __tablename__ = "mail_messagetemplates"
+
+    #: Значения ``scope``. Строкой, а не Enum: то же решение, что у статусов
+    #: кампании — значение сравнивается напрямую с тем, что лежит в базе.
+    SCOPE_USER = "user"
+    SCOPE_ORGANIZATION = "org"
 
     id: Mapped[int] = mapped_column(BIG_INT, primary_key=True, autoincrement=True)
     name: Mapped[str | None] = mapped_column(String(255), default="")
     mask: Mapped[str] = mapped_column(Text, default="")
     mask_json: Mapped[str | None] = mapped_column(Text)
+
+    scope: Mapped[str] = mapped_column(String(8), default=SCOPE_ORGANIZATION, server_default="org")
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID_TYPE, ForeignKey("useraccount_profile.id", ondelete="SET NULL")
+    )
     created_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), default=_utcnow, server_default=func.now()
     )
@@ -367,6 +396,21 @@ class Campaign(Base):
     from_name: Mapped[str | None] = mapped_column(String(255))
 
     scheduled_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    #: Периодичность (ТЗ 2.4): none / daily / weekly / monthly. Значения —
+    #: ``domain.campaign.RepeatRule``; строкой, как и ``status``.
+    repeat_rule: Mapped[str] = mapped_column(String(10), default="none", server_default="none")
+    #: Дата первого запуска периодической рассылки. Хранится отдельно от
+    #: ``scheduled_time``, который после каждой отправки сдвигается вперёд: по
+    #: ней видно, с какого числа рассылка идёт, и от неё берётся число месяца
+    #: для ежемесячного правила.
+    repeat_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: После этого момента повторов больше нет. Пусто — повторять бессрочно.
+    repeat_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: Текущий проход. Растёт на единицу при каждом переносе на следующий раз;
+    #: по нему журнал отправки отделяет этот запуск от предыдущих
+    #: (см. ``CampaignLog.cycle``).
+    repeat_cycle: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
     total_recipients: Mapped[int] = mapped_column(Integer, default=0)
     sent_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -477,6 +521,14 @@ class CampaignLog(Base):
     #: суточная квота израсходована, — а лимит провайдера именно на ящик, и
     #: превышение стоит не ошибки на письме, а блокировки ящика целиком.
     smtp_id: Mapped[int | None] = mapped_column(BIG_INT)
+    #: Номер прохода периодической рассылки (ТЗ 2.4).
+    #:
+    #: «Кому уже отправлено» считается по этому логу, поэтому у повторяющейся
+    #: кампании второй запуск не нашёл бы ни одного нового адреса и ушёл бы
+    #: впустую. Номер прохода разделяет запуски: отбор идёт по текущему, а
+    #: записи прошлых остаются — и для истории, и для суточного лимита ящика,
+    #: который считается по этим же строкам.
+    cycle: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     error_message: Mapped[str | None] = mapped_column(Text)
     opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     clicked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -659,3 +711,148 @@ class Session(Base):
     user_agent: Mapped[str | None] = mapped_column(String(400))
 
     user: Mapped[Profile] = relationship(lazy="joined")
+
+
+# --- Канцелярия: нумерация и трекинг корреспонденции ------------------------
+#
+# Аддитивные таблицы с префиксом ``cbmail_`` — как ``cbmail_session`` и
+# ``cbmail_unsubscribe``, чужие (Django) таблицы не задеты, создаются
+# идемпотентно через init_session. Весь модуль работает только при включённом
+# флаге ``correspondence_enabled``; при выключенном таблицы просто пусты.
+
+
+class Correspondence(Base):
+    """Единица корреспонденции: исходящее или входящее письмо под учётом.
+
+    Регистрационный номер (``reg_number``) — канцелярский, вида ``ИСХ-2026-000123``.
+    ``tracking_id`` — стабильный токен для связывания ответа (мета-ссылка) и
+    поиска в журнале. Для исходящих может быть задан срок ответа; факт ответа
+    фиксируется в ``replied_at`` при привязке входящего ответа.
+    """
+
+    __tablename__ = "cbmail_correspondence"
+
+    id: Mapped[int] = mapped_column(BIG_INT, primary_key=True, autoincrement=True)
+    direction: Mapped[str] = mapped_column(String(3))  # ВХ / ИСХ
+    reg_number: Mapped[str] = mapped_column(String(32), index=True)
+    tracking_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    year: Mapped[int] = mapped_column(Integer)
+    sequence: Mapped[int] = mapped_column(Integer)
+
+    subject: Mapped[str] = mapped_column(String(255), default="")
+    from_email: Mapped[str | None] = mapped_column(String(320))
+    to_email: Mapped[str | None] = mapped_column(String(320), index=True)
+    message_type: Mapped[str | None] = mapped_column(String(64))
+
+    #: Привязка к карточке контрагента (строковый id из системы заказчика).
+    contact_card_id: Mapped[str | None] = mapped_column(String(64), index=True)
+
+    #: Если письмо — часть массовой рассылки, ссылка на кампанию (необязательна).
+    campaign_id: Mapped[int | None] = mapped_column(
+        BIG_INT, ForeignKey("mail_massmailcampaign.id", ondelete="SET NULL")
+    )
+
+    #: Токен письма, НА КОТОРОЕ это является ответом (для входящих). Указывает на
+    #: tracking_id исходного — связь без жёсткого FK, чтобы ответ регистрировался
+    #: даже если исходное удалили.
+    in_reply_to_tracking_id: Mapped[str | None] = mapped_column(String(64), index=True)
+
+    #: ``Message-ID`` письма в почтовом ящике (для входящих).
+    #:
+    #: Отметка «прочитано» ставится после записи в базу и может не поставиться:
+    #: сеть пропала, сервер отказал. По этому полю следующий заход узнаёт уже
+    #: разобранное письмо и не заводит ему второй регистрационный номер.
+    source_message_id: Mapped[str | None] = mapped_column(String(320), index=True)
+
+    deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: Денормализованный статус срока (ожидается/просрочен/получен) — для списка.
+    deadline_status: Mapped[str | None] = mapped_column(String(16))
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, server_default=func.now(), onupdate=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("direction", "year", "sequence", name="cbmail_correspondence_regnum_uniq"),
+    )
+
+
+class CorrespondenceEvent(Base):
+    """Запись журнала событий письма (регистрация, отправка, ответ, срок…).
+
+    ``tracking_id`` продублирован и проиндексирован — журнал листается по письму
+    без join'а. ``payload`` — JSON-строка с деталями (адрес, ошибка, id карточки).
+    """
+
+    __tablename__ = "cbmail_correspondence_event"
+
+    id: Mapped[int] = mapped_column(BIG_INT, primary_key=True, autoincrement=True)
+    correspondence_id: Mapped[int | None] = mapped_column(
+        BIG_INT, ForeignKey("cbmail_correspondence.id", ondelete="CASCADE"), index=True
+    )
+    tracking_id: Mapped[str] = mapped_column(String(64), index=True)
+    type: Mapped[str] = mapped_column(String(32))
+    actor: Mapped[str | None] = mapped_column(String(150))
+    payload: Mapped[str] = mapped_column(Text, default="")
+    at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, server_default=func.now()
+    )
+
+
+class ContactCard(Base):
+    """Карточка контрагента для привязки писем по адресу (``cbmail_contact``).
+
+    Минимальная локальная копия/кэш справочника контрагентов: по ``email`` —
+    точная привязка, по ``domain`` — привязка новых сотрудников известной
+    организации. В установке с внешней системой контрагентов сюда синхронизируются
+    нужные поля; в автономной — ведётся вручную.
+    """
+
+    __tablename__ = "cbmail_contact"
+
+    id: Mapped[int] = mapped_column(BIG_INT, primary_key=True, autoincrement=True)
+    card_id: Mapped[str] = mapped_column(String(64), index=True)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    email: Mapped[str | None] = mapped_column(String(320), index=True)
+    domain: Mapped[str | None] = mapped_column(String(255), index=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, server_default=func.now()
+    )
+
+
+class DeadlineRuleRow(Base):
+    """Правило автоматического назначения срока ответа (``cbmail_deadline_rule``).
+
+    ТЗ 2.6 требует, чтобы администратор настраивал такие правила «в зависимости
+    от типа, тематики или получателя письма» — это ровно три условия ниже.
+    Пустое условие значит «не важно»; срок ставит ПЕРВОЕ подошедшее правило,
+    поэтому порядок задаётся полем ``priority`` (меньше — выше, частные правила
+    должны стоять над общими).
+
+    Хранится отдельной таблицей, а не настройкой в ``.env``: правила меняет
+    канцелярия по ходу работы, а перезапуск сервиса ради срока ответа — не то,
+    что можно требовать от Заказчика.
+    """
+
+    __tablename__ = "cbmail_deadline_rule"
+
+    id: Mapped[int] = mapped_column(BIG_INT, primary_key=True, autoincrement=True)
+    priority: Mapped[int] = mapped_column(Integer, default=100, index=True)
+    hours: Mapped[int] = mapped_column(Integer)
+
+    message_type: Mapped[str | None] = mapped_column(String(64))
+    recipient_domain: Mapped[str | None] = mapped_column(String(255))
+    subject_contains: Mapped[str | None] = mapped_column(String(255))
+
+    #: Выключенное правило остаётся в списке, но срок не назначает. Удалять
+    #: настроенное правило ради временной паузы — верный способ потерять его.
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    comment: Mapped[str] = mapped_column(String(255), default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, server_default=func.now()
+    )

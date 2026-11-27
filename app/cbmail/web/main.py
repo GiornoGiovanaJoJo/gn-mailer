@@ -2,8 +2,10 @@
 
 Middleware выполняет три сквозные задачи одним проходом:
 
-* **Лицензия.** Пока ключ недействителен — 503 на всё, кроме ``/license`` и
-  ``/health``, чтобы клиент мог ввести новый ключ на заблокированном сервисе.
+* **Лицензия.** В этой сборке проверка выключена (``LICENSE_REQUIRED`` не
+  задана), и ``verify_license`` сразу отвечает «годен». Если её включить, пока
+  ключ недействителен — 503 на всё, кроме ``/license`` и ``/health``, чтобы
+  клиент мог ввести новый ключ на заблокированном сервисе.
 * **CSRF-сид.** Гарантирует cookie ``cbmail_csrf`` с непредсказуемым сидом, к
   которому привязываются токены форм.
 * **Flash.** Прокидывает одноразовое сообщение из cookie в контекст шаблона.
@@ -25,6 +27,7 @@ from cbmail.web.errors import install_error_handlers
 from cbmail.web.routers import (
     account,
     campaigns,
+    correspondence,
     license,
     messages,
     misc,
@@ -118,6 +121,7 @@ def create_app() -> FastAPI:
     app.include_router(license.router)
     app.include_router(auth_router.router)
     app.include_router(campaigns.router)
+    app.include_router(correspondence.router)
     app.include_router(messages.router)
     app.include_router(smtp.router)
     app.include_router(stoplist.router)

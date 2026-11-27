@@ -8,8 +8,9 @@
 
 from __future__ import annotations
 
+import calendar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 
 
@@ -176,6 +177,102 @@ def is_due(scheduled_time: datetime | None, now: datetime) -> bool:
     _ensure_aware(scheduled_time, "scheduled_time")
     _ensure_aware(now, "now")
     return (scheduled_time - now).total_seconds() <= SCHEDULE_TOLERANCE_SECONDS
+
+
+# --- Периодические рассылки (ТЗ 2.4) ----------------------------------------
+#
+# ТЗ требует «единоразовая отправка в заданное время, периодическая рассылка
+# (ежедневно, еженедельно, ежемесячно) с возможностью задания времени и даты
+# начала/окончания». Расчёт следующего запуска — чистая функция: это главное
+# место, где можно ошибиться на сутки или на месяц, и проверять его хочется
+# тестами, а не рассылкой, ушедшей не в тот день.
+
+
+class RepeatRule(str, Enum):
+    NONE = "none"
+    DAILY = "daily"
+    WEEKLY = "weekly"
+    MONTHLY = "monthly"
+
+    @property
+    def label(self) -> str:
+        return _REPEAT_LABELS[self]
+
+
+_REPEAT_LABELS: dict[RepeatRule, str] = {
+    RepeatRule.NONE: "Один раз",
+    RepeatRule.DAILY: "Ежедневно",
+    RepeatRule.WEEKLY: "Еженедельно",
+    RepeatRule.MONTHLY: "Ежемесячно",
+}
+
+
+def parse_repeat_rule(value: object) -> RepeatRule:
+    """Значение из формы или базы. Непонятное — «один раз».
+
+    Неизвестное правило нельзя трактовать как периодическое: лучше не повторить
+    рассылку, чем повторить её по угаданному расписанию.
+    """
+    try:
+        return RepeatRule(str(value or "").strip().lower())
+    except ValueError:
+        return RepeatRule.NONE
+
+
+def next_run_at(
+    rule: RepeatRule,
+    *,
+    previous: datetime,
+    until: datetime | None = None,
+    anchor_day: int | None = None,
+) -> datetime | None:
+    """Когда кампания должна уйти в следующий раз.
+
+    ``None`` — повторов больше не будет: правило разовое или следующий запуск
+    выходит за дату окончания.
+
+    Время суток сохраняется от предыдущего запуска: рассылка, назначенная на
+    9:00, должна уходить в 9:00 и через месяц.
+
+    ``anchor_day`` — число месяца из даты НАЧАЛА рассылки, нужен только для
+    ежемесячного правила (см. :func:`_same_day_next_month`).
+    """
+    _ensure_aware(previous, "previous")
+    if rule is RepeatRule.NONE:
+        return None
+
+    if rule is RepeatRule.DAILY:
+        following = previous + timedelta(days=1)
+    elif rule is RepeatRule.WEEKLY:
+        following = previous + timedelta(weeks=1)
+    else:
+        following = _same_day_next_month(previous, anchor_day or previous.day)
+
+    if until is not None:
+        _ensure_aware(until, "until")
+        if following > until:
+            return None
+    return following
+
+
+def _same_day_next_month(moment: datetime, anchor_day: int) -> datetime:
+    """То же число следующего месяца, а при его отсутствии — последнее число.
+
+    Рассылка, назначенная на 31-е, в апреле уходит 30-го, а не перепрыгивает на
+    1 мая: «ежемесячно» для канцелярии значит «один раз в каждом месяце».
+
+    Число берётся из даты начала (``anchor_day``), а не из предыдущего запуска.
+    Иначе рассылка 31-го числа, один раз сдвинувшись на 28 февраля, навсегда
+    осталась бы 28-го — и в марте ушла бы на три дня раньше, чем договорились.
+    """
+    year = moment.year + (moment.month // 12)
+    month = moment.month % 12 + 1
+    day = min(anchor_day, _days_in_month(year, month))
+    return moment.replace(year=year, month=month, day=day)
+
+
+def _days_in_month(year: int, month: int) -> int:
+    return calendar.monthrange(year, month)[1]
 
 
 def _ensure_aware(value: datetime, name: str) -> None:

@@ -22,6 +22,13 @@
           <label class="form-label" for="id_name">Название шаблона</label>
           <input type="text" class="form-control" id="id_name" name="name" value="{{ t.name if t else '' }}" placeholder="Например: Приветственное письмо">
         </div>
+        <div class="mb-2">
+          <label class="form-label" for="id_scope">Кому доступен</label>
+          <select class="form-select" id="id_scope" name="scope">
+            <option value="org" {% if not t or t.scope != 'user' %}selected{% endif %}>Общий — виден всем сотрудникам</option>
+            <option value="user" {% if t and t.scope == 'user' %}selected{% endif %}>Личный — виден только мне</option>
+          </select>
+        </div>
         {#
           Инструкция прямо над редактором.
 
@@ -75,12 +82,17 @@
             <ul class="mb-3 ps-3">
               <li><code>{{ '{{name}}' }}</code> — имя адресата (обращение). Например: «Здравствуйте, {{ '{{name}}' }}!». Имя берётся из списка получателей; если имени нет — подставится «коллеги».</li>
               <li><code>{{ '{{email}}' }}</code> — адрес получателя, у каждого свой.</li>
+              <li><code>{{ '{{дата}}' }}</code> — дата отправки письма в виде 21.10.2026.</li>
+              <li><code>{{ '{{номер}}' }}</code> — регистрационный номер письма (ИСХ-2026-000123). Подставляется, когда включена канцелярия.</li>
+              <li><code>{{ '{{получатель}}' }}</code> — адрес получателя, то же что {{ '{{email}}' }}, но по-русски.</li>
               <li><code>{{ '{{unsubscribe_url}}' }}</code> — ссылка «Отписаться». Вставлять не обязательно: если её нет, сервис добавит отписку в конец письма сам.</li>
             </ul>
             <p class="text-body-secondary small mb-3">
-              Скобки обязательны, буквы английские. Чтобы работало обращение по
-              имени, укажите имена в списке получателей кампании — как это сделать,
-              написано рядом с полем адресов.
+              Скобки обязательны. Если подстановку написать с опечаткой, она так и
+              останется в письме видимой — это сделано нарочно: пустое место на
+              месте номера документа заметить сложнее, чем {{ '{{номер}}' }} в тексте.
+              Чтобы работало обращение по имени, укажите имена в списке получателей
+              кампании — как это сделать, написано рядом с полем адресов.
             </p>
 
             <div class="alert alert-success mb-2 py-2">
@@ -101,6 +113,7 @@
         <div id="editor-loading">Загрузка редактора…</div>
         <iframe id="editor-iframe" src="/static/moderation/libs/emailbuilder/index.html" style="display:none;" allowfullscreen></iframe>
         <textarea id="id_mask" name="mask">{{ t.mask if t and t.mask else '' }}</textarea>
+        <input type="hidden" id="id_image_sizes" name="image_sizes" value="">
         <textarea id="id_mask_json" name="mask_json">{{ t.mask_json if t and t.mask_json else '' }}</textarea>
         <div class="d-flex gap-2 pt-3 border-top">
           <button type="submit" id="submit-btn" class="btn btn-primary">{{ 'Сохранить' if t else 'Создать' }}</button>
@@ -166,12 +179,44 @@
     setTimeout(markEditorReady, 8000);
   }
 
+  // Натуральные размеры картинок письма. Без них Outlook показывает картинку в
+  // исходной величине — снимок на 2000 px распирает письмо. Меряем в браузере,
+  // а не на сервере: адрес картинки задаёт пользователь, и скачивание по нему
+  // с сервера открывало бы доступ во внутреннюю сеть.
+  function measureImages(doc) {
+    const urls = [];
+    Object.values(doc || {}).forEach(function (block) {
+      const props = (block && block.data && block.data.props) || {};
+      const url = props.url || props.imageUrl;
+      if (block && (block.type === 'Image' || block.type === 'Avatar') && url && urls.indexOf(url) < 0) urls.push(url);
+    });
+    return Promise.all(urls.map(function (url) {
+      return new Promise(function (resolve) {
+        const img = new Image();
+        const timer = setTimeout(function () { resolve(null); }, 6000);
+        img.onload = function () {
+          clearTimeout(timer);
+          resolve(img.naturalWidth > 0 ? { width: img.naturalWidth, height: img.naturalHeight } : null);
+        };
+        img.onerror = function () { clearTimeout(timer); resolve(null); };
+        img.src = url;
+      });
+    })).then(function (sizes) {
+      const out = {};
+      urls.forEach(function (url, i) { if (sizes[i]) out[url] = sizes[i]; });
+      return out;
+    });
+  }
+
   window.addEventListener('message', function (event) {
     if (event.data && event.data.type === 'emailBuilderReady') markEditorReady();
     if (event.data && event.data.type === 'document') {
       document.getElementById('id_mask').value = event.data.html || '';
       document.getElementById('id_mask_json').value = JSON.stringify(event.data.document || {});
-      document.getElementById('template-form').submit();
+      measureImages(event.data.document || {}).then(function (sizes) {
+        document.getElementById('id_image_sizes').value = JSON.stringify(sizes);
+        document.getElementById('template-form').submit();
+      });
     }
   });
 

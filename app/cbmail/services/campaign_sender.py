@@ -57,8 +57,18 @@ from cbmail.db.models import (
     Unsubscribe,
 )
 from cbmail.domain import composer, html_document, recipient_list, tracking
-from cbmail.domain.campaign import CampaignStatus, build_send_plan, clamp_batch_size, clamp_interval
+from cbmail.domain.campaign import (
+    CampaignStatus,
+    RepeatRule,
+    build_send_plan,
+    clamp_batch_size,
+    clamp_interval,
+    next_run_at,
+    parse_repeat_rule,
+)
+from cbmail.domain.correspondence import reply_link
 from cbmail.domain.emails import email_domain, normalize_email, parse_emails
+from cbmail.services import correspondence as corr_svc
 from cbmail.smtp.sender import (
     Attachment,
     OutgoingMessage,
@@ -263,6 +273,7 @@ def send_campaign(
                 live,
                 session=session,
                 campaign_id=campaign_id,
+                cycle=campaign.repeat_cycle or 0,
                 run_token=campaign.run_token,
                 pending=pending,
                 message=message,
@@ -465,8 +476,68 @@ def _finish(
         values["total_recipients"] = total
     if sent is not None:
         values["sent_count"] = sent
+    if status is CampaignStatus.SENT:
+        # Последним: перенос на следующий раз обнуляет счётчики этого запуска и
+        # должен перекрыть значения выше, а не наоборот.
+        values.update(_reschedule_values(campaign))
 
     _write_status(session, campaign, values, now=now)
+
+
+def _as_utc(value: datetime | None) -> datetime | None:
+    """Привести время из базы к timezone-aware.
+
+    Колонки объявлены ``timestamptz``, и Postgres возвращает время с зоной. Но
+    SQLite (тесты, локальный прогон) зону теряет, а расчёт расписания наивное
+    время не принимает — намеренно, чтобы не сравнивать несравнимое. Считаем
+    такое время UTC: именно в UTC мы его и записали.
+    """
+    if value is None or value.tzinfo is not None:
+        return value
+    return value.replace(tzinfo=timezone.utc)
+
+
+def _reschedule_values(campaign: Campaign) -> dict[str, object]:
+    """Перевести периодическую кампанию на следующий запуск (ТЗ 2.4).
+
+    Считается в момент завершения отправки, а не отдельной фоновой задачей: так
+    «отправлена» и «назначена на следующий раз» записываются одной транзакцией
+    и кампания не может застрять между состояниями.
+
+    Счётчики обнуляются — иначе следующий запуск начался бы с чужой
+    статистикой, а журнал прошлого запуска остаётся: по нему видно историю.
+    """
+    rule = parse_repeat_rule(campaign.repeat_rule)
+    if rule is RepeatRule.NONE:
+        return {}
+
+    previous = _as_utc(campaign.scheduled_time or campaign.repeat_start_at)
+    if previous is None:
+        return {}
+
+    following = next_run_at(
+        rule,
+        previous=previous,
+        until=_as_utc(campaign.repeat_until),
+        anchor_day=(campaign.repeat_start_at or previous).day,
+    )
+    if following is None:
+        # Срок повторов вышел. Кампания остаётся отправленной; правило
+        # оставляем как есть, чтобы по карточке было видно, чем она была.
+        return {}
+
+    return {
+        "status": CampaignStatus.SCHEDULED.value,
+        "scheduled_time": following,
+        # Новый проход: по нему журнал отправки отделяет этот запуск от
+        # предыдущих, иначе все адреса считались бы уже обслуженными и
+        # следующая рассылка ушла бы в пустоту.
+        "repeat_cycle": (campaign.repeat_cycle or 0) + 1,
+        "sent_count": 0,
+        "failed_count": 0,
+        "opened_count": 0,
+        "clicked_count": 0,
+    }
 
 
 def _release(
@@ -529,7 +600,7 @@ def _must_stop(session: Session, campaign_id: int, run_token: str | None) -> boo
 def _build_plan(session: Session, campaign: Campaign, *, scope_domain: str = ""):
     stoplist = _load_global_stoplist(session)
     stoplist |= _load_unsubscribes(session, scope_domain)
-    already_sent = _load_already_sent(session, campaign.id)
+    already_sent = _load_already_sent(session, campaign.id, campaign.repeat_cycle or 0)
     return build_send_plan(
         raw_recipients=campaign.recipient_emails,
         global_stoplist=stoplist,
@@ -560,11 +631,18 @@ def _load_unsubscribes(session: Session, scope_domain: str) -> set[str]:
     return {normalize_email(email) for email in rows}
 
 
-def _load_already_sent(session: Session, campaign_id: int) -> set[str]:
-    """Адреса, которым письмо уже ушло в предыдущих запусках."""
+def _load_already_sent(session: Session, campaign_id: int, cycle: int = 0) -> set[str]:
+    """Адреса, которым письмо уже ушло в этом проходе рассылки.
+
+    Отбор по ``cycle`` обязателен для периодических кампаний: без него второй
+    запуск считал бы всех получателей обслуженными ещё в прошлый раз и уходил
+    бы впустую.
+    """
     rows = session.execute(
         select(CampaignLog.email).where(
-            CampaignLog.campaign_id == campaign_id, CampaignLog.status == LOG_SENT
+            CampaignLog.campaign_id == campaign_id,
+            CampaignLog.status == LOG_SENT,
+            CampaignLog.cycle == cycle,
         )
     ).scalars()
     return {normalize_email(email) for email in rows}
@@ -731,12 +809,16 @@ def _compose(campaign: Campaign) -> composer.ComposedMessage:
     # обычному пользователю не нужно знать про плейсхолдеры, а массовое письмо без
     # отписки портит репутацию домена. Для письма из простого текста собирается и
     # HTML-версия, чтобы «Отписаться» была кликабельным словом.
+    #
+    # В закрытом контуре футера нет: ссылка вела бы получателя на наш адрес, то
+    # есть за периметр (ТЗ 3.3), да и «отписаться» от служебной корреспонденции
+    # организация не предлагает.
     return composer.compose(
         subject=campaign.subject,
         body=campaign.message,
         header=profile.message_header if profile else None,
         footer=profile.message_footer if profile else None,
-        add_unsubscribe=True,
+        add_unsubscribe=get_settings().tracking_allowed,
         # Домен сервиса: относительные адреса картинок (/media/...) превращаются
         # в полные, иначе у получателя на их месте пусто. Берём именно
         # настроенный публичный адрес, а не запасной localhost из _base_url():
@@ -952,6 +1034,7 @@ def _run_sender(
     *,
     session: Session,
     campaign_id: int,
+    cycle: int,
     run_token: str | None,
     pending: queue.Queue[str],
     cancelled: threading.Event,
@@ -1085,9 +1168,36 @@ def _run_sender(
                 result.interrupted = True
                 return result
 
-            unsub_url = composer.build_unsubscribe_url(base_url, email, scope=sender.scope_domain)
+            # В закрытом контуре (ТЗ 3.3) ссылки отписки не существует: её
+            # некуда вести, не нарушив запрет на выход за периметр.
+            track = get_settings().tracking_allowed
+            unsub_url = (
+                composer.build_unsubscribe_url(base_url, email, scope=sender.scope_domain)
+                if track
+                else ""
+            )
+            # Канцелярия (ТЗ 2.1 и последний пункт 2.4): письмо рассылки — такая
+            # же исходящая корреспонденция, ему нужен регистрационный номер,
+            # мета-ссылка для привязки ответа и запись в журнале со статусом
+            # доставки. Регистрируем ДО подстановок: номер нужен переменной
+            # {{номер}} в теле письма, а присвоенный после отправки он в самом
+            # письме уже не окажется.
+            registration = _register_letter(
+                session,
+                from_email=sender.from_email,
+                to_email=email,
+                subject=message.subject,
+                campaign_id=campaign_id,
+            )
             personalized = message.personalize(
-                email, unsub_url, name=names.get(normalize_email(email))
+                email,
+                unsub_url,
+                name=names.get(normalize_email(email)),
+                variables=composer.standard_variables(
+                    now=now(),
+                    reg_number=registration.correspondence.reg_number if registration else None,
+                    recipient=email,
+                ),
             )
             # Пиксель открытия и переходы по ссылкам. Встраиваются после
             # подстановок: иначе адрес получателя в ссылке отписки не попал бы
@@ -1098,15 +1208,12 @@ def _run_sender(
                 secret=get_settings().secret_key,
                 campaign_id=campaign_id,
                 email=email,
-                unsubscribe_url=unsub_url,
+                unsubscribe_url=unsub_url or None,
+                track_opens=track,
+                track_clicks=track,
             )
-            outgoing = OutgoingMessage(
-                subject=personalized.subject,
-                text_body=personalized.text_body,
-                html_body=html_body,
-                from_email=sender.from_email,
-                attachments=attachments,
-                headers={
+            headers = (
+                {
                     # Позволяет почтовым клиентам показать штатную кнопку
                     # «Отписаться» — без неё пользователи жмут «Спам»,
                     # что портит репутацию домена отправителя.
@@ -1114,13 +1221,40 @@ def _run_sender(
                     # Отписка в один клик (RFC 8058): Gmail и Яндекс требуют её
                     # от массовых отправителей, без неё растёт доля писем в спаме.
                     "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-                },
+                }
+                if track
+                else {}
+            )
+
+            subject = personalized.subject
+            if registration is not None:
+                # В записи храним тему КАК В ПИСЬМЕ: с подставленными
+                # переменными, иначе в журнале останется «Запрос {{номер}}».
+                registration.correspondence.subject = subject[:255]
+                headers = {**headers, **registration.headers}
+                subject = reply_link.tag_subject(
+                    subject, registration.correspondence.tracking_id
+                )
+                session.commit()
+
+            outgoing = OutgoingMessage(
+                subject=subject,
+                text_body=personalized.text_body,
+                html_body=html_body,
+                from_email=sender.from_email,
+                attachments=attachments,
+                headers=headers,
             )
 
             try:
                 smtp.send(outgoing, email)
             except SmtpError as exc:
-                _log_failure(session, campaign_id, email, exc, now=now, smtp_id=sender.profile.id)
+                if registration is not None:
+                    corr_svc.mark_failed(session, registration, error=str(exc))
+                _log_failure(
+                    session, campaign_id, email, exc,
+                    now=now, smtp_id=sender.profile.id, cycle=cycle,
+                )
                 result.failed += 1
                 result.errors.append(f"{email}: {exc}")
                 # Соединение могло умереть на этом письме — сбрасываем, чтобы
@@ -1128,7 +1262,12 @@ def _run_sender(
                 if _is_fatal(exc):
                     _drop()
             else:
-                _log_success(session, campaign_id, email, now=now, smtp_id=sender.profile.id)
+                if registration is not None:
+                    corr_svc.mark_sent(session, registration, to_email=email)
+                _log_success(
+                    session, campaign_id, email,
+                    now=now, smtp_id=sender.profile.id, cycle=cycle,
+                )
                 result.sent += 1
                 if remaining is not None:
                     remaining -= 1
@@ -1142,6 +1281,7 @@ def _dispatch(
     *,
     session: Session,
     campaign_id: int,
+    cycle: int,
     run_token: str | None,
     pending: queue.Queue[str],
     message: composer.ComposedMessage,
@@ -1168,6 +1308,7 @@ def _dispatch(
                 senders[0],
                 session=session,
                 campaign_id=campaign_id,
+                cycle=cycle,
                 run_token=run_token,
                 pending=pending,
                 cancelled=cancelled,
@@ -1193,6 +1334,7 @@ def _dispatch(
                     sender,
                     session=own,
                     campaign_id=campaign_id,
+                    cycle=cycle,
                     run_token=run_token,
                     pending=pending,
                     cancelled=cancelled,
@@ -1239,6 +1381,46 @@ def _is_fatal(exc: SmtpError) -> bool:
     return isinstance(exc, SmtpConnectionError)
 
 
+def _register_letter(
+    session: Session,
+    *,
+    from_email: str,
+    to_email: str,
+    subject: str,
+    campaign_id: int,
+) -> corr_svc.OutgoingRegistration | None:
+    """Завести письмо рассылки в канцелярии. ``None`` — канцелярия выключена.
+
+    Коммит сразу: регистрационный номер должен быть зафиксирован до того, как
+    письмо уйдёт. Иначе при обрыве процесса между отправкой и коммитом адресат
+    получил бы письмо с номером, которого в журнале нет.
+
+    Сбой регистрации рассылку не останавливает. Канцелярия — учёт поверх
+    отправки; ронять из-за неё рассылку, которая в остальном исправна, значит
+    менять «письмо не учтено» на «письмо не отправлено», что хуже.
+    """
+    if not get_settings().correspondence_enabled:
+        return None
+    try:
+        registration = corr_svc.register_outgoing(
+            session,
+            from_email=from_email,
+            to_email=to_email,
+            subject=subject,
+            campaign_id=campaign_id,
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+        logger.exception(
+            "Кампания %s, адрес %s: не удалось зарегистрировать письмо в канцелярии",
+            campaign_id,
+            to_email,
+        )
+        return None
+    return registration
+
+
 def _log_success(
     session: Session,
     campaign_id: int,
@@ -1246,11 +1428,15 @@ def _log_success(
     *,
     now: Callable[[], datetime],
     smtp_id: int | None = None,
+    cycle: int = 0,
 ) -> None:
     # Ящик записываем в сам лог: суточный лимит принадлежит ящику, а рассылка
     # идёт с нескольких сразу — по кампании чужую квоту уже не отличить.
     session.add(
-        CampaignLog(campaign_id=campaign_id, email=email, status=LOG_SENT, smtp_id=smtp_id)
+        CampaignLog(
+            campaign_id=campaign_id, email=email, status=LOG_SENT,
+            smtp_id=smtp_id, cycle=cycle,
+        )
     )
     session.execute(
         update(Campaign)
@@ -1270,6 +1456,7 @@ def _log_failure(
     *,
     now: Callable[[], datetime],
     smtp_id: int | None = None,
+    cycle: int = 0,
 ) -> None:
     session.add(
         CampaignLog(
@@ -1278,6 +1465,7 @@ def _log_failure(
             status=LOG_FAILED,
             error_message=str(exc)[:2000],
             smtp_id=smtp_id,
+            cycle=cycle,
         )
     )
     session.execute(

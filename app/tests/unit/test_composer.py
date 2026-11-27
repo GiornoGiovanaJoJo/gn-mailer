@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import pytest
 
 from cbmail.domain import composer
@@ -293,3 +295,105 @@ class TestNamePlaceholder:
         out = msg.personalize("ivan@mail.ru", name="A & B <b>")
         assert "A &amp; B &lt;b&gt;" in out.html_body
         assert "<b>" not in out.html_body.split("Привет")[1][:40]
+
+
+class TestTemplateVariables:
+    """Произвольные переменные шаблона (ТЗ 2.5 и 2.4).
+
+    До этого подстановок было ровно три — адрес, имя и ссылка отписки. ТЗ
+    требует «динамические переменные (например, имя получателя, дата, номер
+    документа)», то есть произвольный словарь, задаваемый при отправке.
+    """
+
+    def test_arbitrary_variable_is_substituted(self) -> None:
+        msg = composer.compose(subject="Запрос {{номер}}", body="от {{дата}}")
+        out = msg.personalize(
+            "a@x.ru", variables={"номер": "ИСХ-2026-000007", "дата": "21.10.2026"}
+        )
+        assert out.subject == "Запрос ИСХ-2026-000007"
+        assert "от 21.10.2026" in out.text_body
+
+    def test_unknown_variable_stays_visible(self) -> None:
+        # Нарочно: пустое место на месте номера документа канцелярия не
+        # заметит, а {{номер_договора}} в тексте увидит сразу.
+        msg = composer.compose(subject="Т", body="Договор {{номер_договора}} от {{дата}}")
+        out = msg.personalize("a@x.ru", variables={"дата": "21.10.2026"})
+        assert "{{номер_договора}}" in out.text_body
+        assert "21.10.2026" in out.text_body
+
+    def test_variable_value_is_escaped_in_html(self) -> None:
+        msg = composer.compose(subject="Т", body="<p>{{контрагент}}</p>")
+        out = msg.personalize("a@x.ru", variables={"контрагент": 'ООО "А & Б" <ИНН>'})
+        assert "&amp;" in out.html_body and "&lt;ИНН&gt;" in out.html_body
+
+    def test_unsubscribe_url_is_not_escaped(self) -> None:
+        # Ссылка — наш собственный адрес: & в параметрах, превращённый в
+        # &amp;, сломал бы переход по ней.
+        msg = composer.compose(subject="Т", body='<a href="{{unsubscribe_url}}">Отписаться</a>')
+        out = msg.personalize("a@x.ru", "https://m.ru/u?e=a@x.ru&d=x.ru")
+        assert "https://m.ru/u?e=a@x.ru&d=x.ru" in out.html_body
+
+    def test_used_variables_lists_names_for_the_editor(self) -> None:
+        found = composer.used_variables("Запрос {{номер}}", "<p>{{дата}}, {{ name }}</p>")
+        assert found == ["name", "дата", "номер"]
+
+    def test_standard_variables_skip_unknown_values(self) -> None:
+        values = composer.standard_variables(now=datetime(2026, 10, 21), recipient="a@x.ru")
+        assert values[composer.VAR_DATE] == "21.10.2026"
+        assert values[composer.VAR_RECIPIENT] == "a@x.ru"
+        # Номера нет — переменная останется видимой в письме.
+        assert composer.VAR_REG_NUMBER not in values
+
+
+class TestPlaceholderSpelling:
+    """Подстановки в том виде, в каком их набирают люди и конструктор gravity.
+
+    В НИИПП подстановка искала точную строку «{{name}}», в gn-mailer — только
+    email/name/unsubscribe без учёта регистра. Объединённая версия должна
+    понимать и то и другое, иначе один из контуров снова получит в письме
+    буквальное «{{ Name }}» или пустое место на месте номера.
+    """
+
+    @pytest.mark.parametrize("spelling", ["{{name}}", "{{ name }}", "{{Name}}", "{{ NAME }}"])
+    def test_name_in_any_spelling(self, spelling: str) -> None:
+        out = composer.compose(subject="Т", body=f"Здравствуйте, {spelling}!").personalize(
+            "a@x.ru", name="Иван"
+        )
+        assert out.text_body == "Здравствуйте, Иван!"
+
+    @pytest.mark.parametrize("spelling", ["{{email}}", "{{EMAIL}}", "{{ Email }}"])
+    def test_email_in_any_spelling(self, spelling: str) -> None:
+        out = composer.compose(subject=spelling, body="т").personalize("a@x.ru")
+        assert out.subject == "a@x.ru"
+
+    @pytest.mark.parametrize("spelling", ["{{unsubscribe}}", "{{unsubscribe_url}}", "{{ Unsubscribe_URL }}"])
+    def test_unsubscribe_synonyms(self, spelling: str) -> None:
+        msg = composer.compose(subject="Т", body=f'<a href="{spelling}">Отписаться</a>', add_unsubscribe=True)
+        out = msg.personalize("a@x.ru", "https://m.ru/u?e=1&d=2")
+        assert 'href="https://m.ru/u?e=1&d=2"' in out.html_body
+        # Пользователь поставил ссылку сам — второй подвал не нужен.
+        assert out.html_body.count("Отписаться") == 1
+
+    def test_russian_variables_case_insensitive(self) -> None:
+        msg = composer.compose(subject="Т", body="{{ Дата }} {{номер}} {{получатель}} {{Контрагент}}")
+        out = msg.personalize(
+            "a@x.ru",
+            variables={"дата": "27.11.2026", "номер": "ИСХ-1", "получатель": "a@x.ru", "контрагент": "ООО А"},
+        )
+        assert out.text_body == "27.11.2026 ИСХ-1 a@x.ru ООО А"
+
+    def test_unfilled_variable_and_unsubscribe_stay_visible(self) -> None:
+        out = composer.compose(subject="Т", body="{{номер}} {{unsubscribe}}").personalize("a@x.ru")
+        assert out.text_body == "{{номер}} {{unsubscribe}}"
+
+    def test_backreference_in_value_is_literal(self) -> None:
+        out = composer.compose(subject="Т", body="{{name}}").personalize("a@x.ru", name=r"\1 \g<0>")
+        assert out.text_body == r"\1 \g<0>"
+
+    def test_system_values_win_over_template_variables(self) -> None:
+        # Переменная с именем email из файла получателей не должна подменить
+        # адрес, на который реально уходит письмо.
+        out = composer.compose(subject="{{email}}", body="т").personalize(
+            "a@x.ru", variables={"email": "b@y.ru"}
+        )
+        assert out.subject == "a@x.ru"

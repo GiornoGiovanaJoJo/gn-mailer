@@ -40,6 +40,8 @@ from __future__ import annotations
 
 import re
 
+from cbmail.domain.email_harden import is_hardened
+
 # Ширина колонки письма — для вызывающего кода, который считает раскладку.
 EMAIL_WIDTH = 600
 
@@ -289,6 +291,10 @@ def constrain_for_outlook(html: str) -> str:
     правило «вёрстку не трогаем» остаётся в силе.
     """
     if not html or _MSO_FRAME_MARK in html:
+        return html
+    # Письмо из конструктора уже держит 600 px атрибутом холста (см.
+    # email_harden) — вторая рамка только сдвинула бы шапку и подвал.
+    if is_hardened(html):
         return html
     width = outlook_frame_width(html)
     if width is None:

@@ -14,7 +14,7 @@ from celery.signals import worker_shutting_down
 
 from cbmail.core.licensing import verify_license
 from cbmail.db.session import sync_session_scope
-from cbmail.services import campaign_sender
+from cbmail.services import campaign_sender, deadline_notices, mailbox_reader
 from cbmail.services.campaign_sender import CampaignNotSendable
 from cbmail.workers.celery_app import celery_app
 
@@ -82,6 +82,27 @@ def maintenance_tick() -> dict:
         # задачи ждут свободного процесса час.
         due = campaign_sender.find_due_campaigns(session, now)
 
+        # Сроки ответа (ТЗ 2.6). В том же тике: отдельное расписание для
+        # задачи, которая делает запрос и обычно не находит работы, — лишняя
+        # движущаяся часть. Сбой здесь не должен ронять диспетчер рассылок:
+        # без него не уйдут письма, а это дороже непосланного напоминания.
+        try:
+            notices = deadline_notices.run(session, now=now)
+        except Exception:
+            session.rollback()
+            logger.exception("Тик обслуживания: уведомления о сроках не обработаны")
+            notices = deadline_notices.NoticeRun()
+
+        # Входящая почта (ТЗ 2.7): ставим ответы на учёт и привязываем их к
+        # нашим исходящим. Так же отделено от диспетчера рассылок: недоступный
+        # IMAP не должен мешать отправке.
+        try:
+            incoming = mailbox_reader.poll(session, now=now)
+        except Exception:
+            session.rollback()
+            logger.exception("Тик обслуживания: входящая почта не обработана")
+            incoming = mailbox_reader.PollResult()
+
     for campaign_id in due:
         try:
             send_campaign_task.delay(campaign_id, force=False)
@@ -92,4 +113,13 @@ def maintenance_tick() -> dict:
                 "Кампания %s помечена в очередь, но задача не поставлена", campaign_id, exc_info=True
             )
 
-    return {"recovered": len(recovered), "dispatched": len(due)}
+    return {
+        "recovered": len(recovered),
+        "dispatched": len(due),
+        "deadlines_overdue": notices.overdue,
+        "deadlines_warned": notices.warned,
+        "notices_sent": notices.sent,
+        "notices_failed": notices.failed,
+        "incoming_registered": incoming.registered,
+        "incoming_linked": incoming.linked,
+    }

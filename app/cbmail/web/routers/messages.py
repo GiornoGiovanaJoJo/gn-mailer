@@ -146,25 +146,69 @@ async def _smtp_profiles(db: AsyncSession, user: Profile) -> list[SmtpProfile]:
 
 
 def _send_single(profile: SmtpProfile, recipients: list[str], subject: str, body: str) -> None:
-    """Отправить одно письмо на список адресов (синхронно, для to_thread)."""
+    """Отправить одно письмо на список адресов (синхронно, для to_thread).
+
+    При включённой канцелярии (``correspondence_enabled``) каждому письму
+    присваивается регистрационный номер, в заголовки ставится мета-ссылка
+    «Ответить», а факт отправки пишется в журнал — чтобы потом связать ответ с
+    исходным письмом. При выключенном флаге поведение прежнее.
+    """
+    settings = get_settings()
     credentials = SmtpCredentials.from_profile(profile)
     composed = composer.compose(
         subject=subject, body=body,
         header=profile.message_header, footer=profile.message_footer,
         # Относительные адреса картинок → полные, иначе у получателя пусто.
-        images_base_url=get_settings().public_base_url or None,
+        images_base_url=settings.public_base_url or None,
     )
-    composed, inline_images = embed_local_images(composed)
     from_email = resolve_from_email(credentials, profile.default_from_email)
-    with SmtpSession(credentials) as smtp:
+    composed, inline_images = embed_local_images(composed)
+
+    if not settings.correspondence_enabled:
+        with SmtpSession(credentials) as smtp:
+            for addr in recipients:
+                personal = composed.personalize(addr)
+                outgoing = OutgoingMessage(
+                    subject=personal.subject, text_body=personal.text_body,
+                    html_body=personal.html_body, from_email=from_email,
+                    attachments=inline_images,
+                )
+                smtp.send(outgoing, addr)
+        return
+
+    _send_single_with_correspondence(credentials, from_email, composed, recipients, inline_images)
+
+
+def _send_single_with_correspondence(credentials, from_email, composed, recipients, inline_images) -> None:
+    """Отправка с регистрацией каждого письма в канцелярии (флаг включён)."""
+    from cbmail.db.session import sync_session_scope
+    from cbmail.domain.correspondence import reply_link
+    from cbmail.services import correspondence as corr_svc
+
+    with sync_session_scope() as session, SmtpSession(credentials) as smtp:
         for addr in recipients:
+            reg = corr_svc.register_outgoing(
+                session, from_email=from_email, to_email=addr, subject=composed.subject
+            )
+            session.commit()  # номер и запись фиксируем до отправки
             personal = composed.personalize(addr)
             outgoing = OutgoingMessage(
-                subject=personal.subject, text_body=personal.text_body,
-                html_body=personal.html_body, from_email=from_email,
+                # Тему помечаем скрытым токеном (запасной канал привязки ответа).
+                subject=reply_link.tag_subject(personal.subject, reg.correspondence.tracking_id),
+                text_body=personal.text_body,
+                html_body=personal.html_body,
+                from_email=from_email,
+                headers=reg.headers,
                 attachments=inline_images,
             )
-            smtp.send(outgoing, addr)
+            try:
+                smtp.send(outgoing, addr)
+            except SmtpError as exc:
+                corr_svc.mark_failed(session, reg, error=str(exc))
+                session.commit()
+                raise
+            corr_svc.mark_sent(session, reg, to_email=addr)
+            session.commit()
 
 
 @router.get("/messages/new")

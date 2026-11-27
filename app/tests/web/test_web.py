@@ -7,101 +7,11 @@
 from __future__ import annotations
 
 import re
-import uuid
 from datetime import datetime, timedelta, timezone
 
-import pytest
-from sqlalchemy import create_engine
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from sqlalchemy.orm import Session as OrmSession
 from starlette.testclient import TestClient
 
-from cbmail.core.security import hash_password
-from cbmail.db.models import Base, Message, Profile
-
 _CSRF_RE = re.compile(r'name="csrfmiddlewaretoken" value="([^"]+)"')
-
-
-@pytest.fixture
-def client(tmp_path, monkeypatch):
-    db_file = tmp_path / "web.db"
-    url_sync = f"sqlite:///{db_file}"
-    url_async = f"sqlite+aiosqlite:///{db_file}"
-
-    sync_engine = create_engine(url_sync, future=True)
-    Base.metadata.create_all(sync_engine)
-    user_id = uuid.uuid4()
-    with OrmSession(sync_engine) as s:
-        s.add(
-            Profile(
-                id=user_id,
-                password=hash_password("secret", iterations=1000),
-                username="tester",
-                first_name="Иван",
-                last_name="Тестов",
-                email="tester@example.com",
-                is_active=True,
-                is_staff=True,
-                is_superuser=False,
-                type=1,
-                gender=1,
-                avatar="",
-                online=False,
-                blocked=False,
-                deleted=False,
-            )
-        )
-        s.add(
-            Profile(
-                id=uuid.uuid4(),
-                password=hash_password("secret", iterations=1000),
-                username="boss",
-                first_name="Босс",
-                last_name="",
-                email="boss@example.com",
-                is_active=True,
-                is_staff=True,
-                is_superuser=True,
-                type=1,
-                gender=1,
-                avatar="",
-                online=False,
-                blocked=False,
-                deleted=False,
-            )
-        )
-        s.add_all(
-            [
-                Message(
-                    id=uuid.uuid4(),
-                    custom_id=f"MSG-{i}",
-                    user_id=user_id,
-                    clients="a@example.com",
-                    message=f"<p>Тело письма {i}</p>",
-                    subject=f"Письмо номер {i}",
-                    message_type="outgoing",
-                    self_field=False,
-                )
-                for i in range(1, 4)
-            ]
-        )
-        s.commit()
-
-    async_engine = create_async_engine(url_async, future=True)
-    factory = async_sessionmaker(async_engine, expire_on_commit=False, autoflush=False)
-
-    async def _get_db():
-        async with factory() as session:
-            yield session
-
-    monkeypatch.setattr("cbmail.web.main.verify_license", lambda *a, **k: (True, "ok"))
-
-    from cbmail.web.deps import get_db
-    from cbmail.web.main import create_app
-
-    app = create_app()
-    app.dependency_overrides[get_db] = _get_db
-    return TestClient(app)
 
 
 def _csrf(client: TestClient, url: str) -> str:
@@ -899,3 +809,30 @@ def test_send_now_survives_broker_outage(client, monkeypatch):
     location = resp.headers["location"]
     detail = client.get(location).text
     assert "Черновик" not in detail, "кампания всё равно поставлена в очередь"
+
+
+def test_builder_template_saved_in_strict_layout(client):
+    """Письмо из конструктора сохраняется уже в той вёрстке, что уйдёт получателю."""
+    from tests.unit.test_email_harden import BUILDER_HTML
+
+    _login(client)
+    token = _csrf(client, "/templates/new")
+    created = client.post(
+        "/templates/",
+        data={
+            "csrfmiddlewaretoken": token,
+            "name": "Из конструктора",
+            "mask": BUILDER_HTML,
+            "mask_json": '{"root":{"type":"EmailLayout","data":{}}}',
+            "image_sizes": '{"https://x.test/a.jpg":{"width":1200,"height":600}}',
+        },
+        follow_redirects=False,
+    )
+    assert created.status_code == 303
+    import re as _re
+
+    page = client.get("/templates/").text
+    tid = max(int(x) for x in _re.findall(r"/templates/(\d+)/edit", page))
+    html = client.get(f"/templates/{tid}/content").json()["html"]
+    assert "gravity-email-layout" in html
+    assert 'width="600"' in html

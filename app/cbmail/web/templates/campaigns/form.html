@@ -7,6 +7,11 @@
   {% if c.scheduled_time is string %}{% set sched = c.scheduled_time %}
   {% else %}{% set sched = c.scheduled_time.strftime('%Y-%m-%dT%H:%M') %}{% endif %}
 {% endif %}
+{% set repeat = (c.repeat_rule if c and c.repeat_rule else 'none') %}
+{% set repeat_until = '' %}
+{% if c and c.repeat_until and c.repeat_until is not string %}
+  {% set repeat_until = c.repeat_until.strftime('%Y-%m-%dT%H:%M') %}
+{% endif %}
 <div class="col-12">
   <div class="d-flex justify-content-between align-items-center mb-4">
     <h5 class="mb-0">{{ 'Редактирование кампании' if c and c.id else 'Новая рассылка' }}</h5>
@@ -111,6 +116,21 @@
           <div class="col-md-4"><label class="form-label" for="c_interval">Пауза между письмами, сек</label><input type="number" id="c_interval" name="message_interval" class="form-control" value="{{ c.message_interval if c else 2 }}" min="0">
             <div class="form-text">Чтобы не попасть в спам. Можно оставить 2.</div></div>
           <div class="col-md-4"><label class="form-label" for="c_scheduled">Когда отправить <span class="text-body-secondary">(для «Запланировать»)</span></label><input type="datetime-local" id="c_scheduled" name="scheduled_time" class="form-control" value="{{ sched }}"></div>
+          <div class="col-md-4">
+            <label class="form-label" for="c_repeat">Повторять</label>
+            <select class="form-select" id="c_repeat" name="repeat_rule">
+              <option value="none" {% if repeat == 'none' %}selected{% endif %}>Один раз</option>
+              <option value="daily" {% if repeat == 'daily' %}selected{% endif %}>Ежедневно</option>
+              <option value="weekly" {% if repeat == 'weekly' %}selected{% endif %}>Еженедельно</option>
+              <option value="monthly" {% if repeat == 'monthly' %}selected{% endif %}>Ежемесячно</option>
+            </select>
+            <div class="form-text">Время отправки берётся из поля слева. Ежемесячная рассылка 31-го числа в коротких месяцах уходит последним днём.</div>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label" for="c_repeat_until">Повторять до <span class="text-body-secondary">(по желанию)</span></label>
+            <input type="datetime-local" id="c_repeat_until" name="repeat_until" class="form-control" value="{{ repeat_until }}">
+            <div class="form-text">Пусто — повторять без ограничения срока.</div>
+          </div>
         </div>
         <div class="mt-3"><label class="form-label" for="c_attachments">Вложения <span class="text-body-secondary">(до 3 файлов, ≤ 10 МБ)</span></label><input type="file" id="c_attachments" name="attachments" class="form-control" multiple>
           {% if c and c.id %}<div class="form-text">Новые файлы добавляются к уже прикреплённым.</div>{% endif %}</div>

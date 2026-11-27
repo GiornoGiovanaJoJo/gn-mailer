@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from html import unescape
 from html.parser import HTMLParser
 
+from cbmail.domain.email_harden import EMAIL_CANVAS, is_hardened
 from cbmail.domain.html_document import (
     absolutize_images,
     cap_images,
@@ -34,6 +36,62 @@ UNSUBSCRIBE_PLACEHOLDER = "{{unsubscribe_url}}"
 NAME_PLACEHOLDER = "{{name}}"
 DEFAULT_NAME = "коллеги"
 
+#: Любая переменная в теле письма: ``{{номер_документа}}``, ``{{дата}}``.
+#: Имя может быть русским — шаблоны пишет канцелярия, а не разработчик.
+_PLACEHOLDER_RE = re.compile(r"\{\{\s*([\w.-]+)\s*\}\}", re.UNICODE)
+
+#: Имена, под которыми подставляются значения, известные самой системе
+#: (ТЗ 2.4: «имя получателя, дата, номер документа»). Заданы здесь, а не по
+#: месту использования, чтобы подсказка в редакторе и подстановка при отправке
+#: не разошлись.
+VAR_DATE = "дата"
+VAR_REG_NUMBER = "номер"
+VAR_RECIPIENT = "получатель"
+VAR_CONTACT = "контрагент"
+
+#: Что показывать в подсказке над редактором шаблона.
+KNOWN_VARIABLES: dict[str, str] = {
+    "name": "имя получателя из списка (иначе «коллеги»)",
+    "email": "адрес получателя",
+    VAR_DATE: "дата отправки, ДД.ММ.ГГГГ",
+    VAR_REG_NUMBER: "регистрационный номер письма",
+    VAR_RECIPIENT: "адрес получателя",
+    VAR_CONTACT: "наименование контрагента из карточки",
+}
+
+
+def used_variables(*texts: str | None) -> list[str]:
+    """Какие переменные встречаются в тексте — для подсказки в интерфейсе."""
+    found: set[str] = set()
+    for text in texts:
+        if text:
+            found.update(_PLACEHOLDER_RE.findall(text))
+    return sorted(found)
+
+
+def standard_variables(
+    *,
+    now: datetime | None = None,
+    reg_number: str | None = None,
+    recipient: str | None = None,
+    contact: str | None = None,
+) -> dict[str, str]:
+    """Значения переменных, которые система знает сама.
+
+    Незаполненное значение в словарь НЕ кладётся: пропущенная переменная должна
+    остаться видимой в письме (см. :meth:`ComposedMessage.personalize`), а не
+    превратиться в пустое место, которого никто не заметит.
+    """
+    values: dict[str, str] = {VAR_DATE: (now or datetime.now()).strftime("%d.%m.%Y")}
+    if reg_number:
+        values[VAR_REG_NUMBER] = reg_number
+    if recipient:
+        values[VAR_RECIPIENT] = recipient
+    if contact:
+        values[VAR_CONTACT] = contact
+    return values
+
+
 _UNSUBSCRIBE_RE = re.compile(r"\{\{\s*unsubscribe(?:_url)?\s*\}\}", re.IGNORECASE)
 
 
@@ -48,27 +106,41 @@ class ComposedMessage:
         email: str,
         unsubscribe_url: str | None = None,
         name: str | None = None,
+        variables: dict[str, str] | None = None,
     ) -> ComposedMessage:
-        """Подставить адрес и обращение получателя в заранее собранное тело.
+        """Подставить адрес, обращение и переменные шаблона в собранное тело.
 
         Выполняется для каждого получателя отдельно, но разбор и сборка тела —
         один раз на кампанию: раньше HTML-шаблон рендерился заново на каждое
         письмо, что на рассылке в 10 000 адресов означало 10 000 рендеров.
 
         ``name`` — имя адресата из списка получателей. Пустое имя заменяется
-        запасным обращением DEFAULT_NAME. В HTML-версии имя ЭКРАНИРУЕТСЯ: имя
-        вроде ``A & B <отдел>`` иначе сломало бы вёрстку письма или позволило бы
-        подмешать разметку из списка получателей.
+        запасным обращением DEFAULT_NAME. В HTML-версии имя и значения
+        переменных ЭКРАНИРУЮТСЯ: значение вроде ``A & B <отдел>`` иначе сломало
+        бы вёрстку письма или позволило бы подмешать разметку из списка
+        получателей.
+
+        ``variables`` — произвольные переменные шаблона (ТЗ 2.5), ``{{дата}}``,
+        ``{{номер}}`` и прочие. Переменная, для которой значения нет, остаётся
+        в письме как есть: пустое место на месте номера документа канцелярия не
+        заметит, а ``{{номер}}`` в тексте увидит сразу.
         """
         display = name.strip() if name and name.strip() else DEFAULT_NAME
 
-        base = {"email": email, "name": display}
+        # Ключи — имена переменных без скобок и в нижнем регистре: так
+        # «{{ Name }}», «{{EMAIL}}» и «{{Дата}}» находят своё значение.
+        base = {_var_key(key): str(value) for key, value in (variables or {}).items()}
+        base.update({"email": email, "name": display})
         if unsubscribe_url is not None:
             base["unsubscribe_url"] = unsubscribe_url
 
-        html_repl = dict(base)
-        html_repl["email"] = _escape_name(email)
-        html_repl["name"] = _escape_name(display)
+        # Адрес отписки — наш собственный URL, экранировать его не нужно и
+        # нельзя: ``&`` в параметрах превратился бы в ``&amp;`` и ссылка бы
+        # перестала работать.
+        html_repl = {
+            key: (value if key == "unsubscribe_url" else _escape_name(value))
+            for key, value in base.items()
+        }
 
         return ComposedMessage(
             subject=_apply(self.subject, base),
@@ -77,20 +149,24 @@ class ComposedMessage:
         )
 
 
-# Плейсхолдер в том виде, в каком его набирают люди: «{{ name }}», «{{Name}}»,
-# «{{EMAIL}}». Точное совпадение строки пропускало всё, кроме канонической
-# записи, и получатель видел в письме буквальное «{{ name }}».
-_PLACEHOLDER_RE = re.compile(r"\{\{\s*(email|name|unsubscribe(?:_url)?)\s*\}\}", re.IGNORECASE)
+def _var_key(name: str) -> str:
+    """Имя переменной в том виде, по которому ищется значение.
+
+    Люди набирают «{{ name }}», «{{Name}}», «{{EMAIL}}» — точное совпадение
+    строки пропускало всё, кроме канонической записи, и получатель видел в
+    письме буквальное «{{ name }}». ``{{unsubscribe}}`` — синоним
+    ``{{unsubscribe_url}}``: так ссылку отписки называет конструктор gravity.
+    """
+    key = name.strip().casefold()
+    return "unsubscribe_url" if key == "unsubscribe" else key
 
 
 def _apply(text: str, replacements: dict[str, str]) -> str:
     # Замена функцией, а не строкой: значение берётся как есть, без разбора
-    # «\1» и «\g<…>», которые могли бы оказаться в имени из списка получателей.
+    # «» и «\g<…>», которые могли бы оказаться в имени из списка получателей.
+    # Переменная без значения остаётся в тексте видимой — см. personalize.
     def substitute(match: re.Match[str]) -> str:
-        key = match.group(1).lower()
-        if key.startswith("unsubscribe"):
-            key = "unsubscribe_url"
-        return replacements.get(key, match.group(0))
+        return replacements.get(_var_key(match.group(1)), match.group(0))
 
     return _PLACEHOLDER_RE.sub(substitute, text)
 
@@ -187,16 +263,29 @@ def _wrap_html(
     её на лету уже ломала письма у получателей, см. html_document.
     """
     document = ensure_email_document(cap_images(body))
-    before = f"<div>{_escape_to_html(header)}</div>" if header and header.strip() else ""
+    # У строгого письма шапка и подвал встают в ту же колонку 600 px, что и
+    # само письмо: иначе на широком экране подпись висит у левого края окна,
+    # а письмо стоит по центру.
+    frame = _in_canvas if is_hardened(body) else (lambda inner: inner)
+    before = frame(f"<div>{_escape_to_html(header)}</div>") if header and header.strip() else ""
     tail: list[str] = []
     if footer and footer.strip():
-        tail.append(f"<div>{_escape_to_html(footer)}</div>")
+        tail.append(frame(f"<div>{_escape_to_html(footer)}</div>"))
     if add_unsubscribe:
-        tail.append(_html_unsub_footer())
+        tail.append(frame(_html_unsub_footer()))
     # Рамка ставится последней, чтобы накрыть и шапку с подвалом: они тоже
     # растягивались бы на всю ширину окна Outlook.
     return constrain_for_outlook(
         insert_into_body(document, before=before, after="\n".join(tail))
+    )
+
+
+def _in_canvas(inner: str) -> str:
+    return (
+        f'<table role="presentation" align="center" width="{EMAIL_CANVAS}" cellpadding="0" '
+        f'cellspacing="0" border="0" style="width:100%;max-width:{EMAIL_CANVAS}px;margin:0 auto;'
+        'border-collapse:collapse"><tr><td style="padding:8px 24px;font-family:Arial,Helvetica,'
+        f'sans-serif;font-size:14px;color:#555555">{inner}</td></tr></table>'
     )
 
 

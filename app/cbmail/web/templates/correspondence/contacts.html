@@ -1,0 +1,110 @@
+{% extends "base_sneat.html" %}
+{% block title %}Контрагенты{% endblock %}
+{% block content %}
+<div class="col-12">
+  <div class="row">
+    <div class="col-lg-4">
+      <div class="card mb-4">
+        <div class="card-header">
+          <h5 class="card-title mb-0"><i class="bx bx-plus-circle me-2 text-primary"></i>Новая карточка</h5>
+        </div>
+        <div class="card-body">
+          <form method="post" action="/correspondence/contacts">
+            {{ csrf_input(request)|safe }}
+            <div class="mb-3">
+              <label class="form-label" for="k_title">Наименование</label>
+              <input type="text" id="k_title" name="title" class="form-control" placeholder="ООО «Ромашка»" required autocomplete="off">
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="k_email">Адрес</label>
+              <input type="email" id="k_email" name="email" class="form-control" placeholder="ivan@romashka.ru" autocomplete="off">
+              <div class="form-text">Точная привязка письма к этой карточке.</div>
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="k_domain">Домен</label>
+              <input type="text" id="k_domain" name="domain" class="form-control" placeholder="romashka.ru" autocomplete="off">
+              <div class="form-text">Чтобы письма новых сотрудников той же организации тоже находили карточку. Пусто — возьмём из адреса.</div>
+            </div>
+            <div class="mb-3">
+              <label class="form-label" for="k_card">Код в учётной системе</label>
+              <input type="text" id="k_card" name="card_id" class="form-control" placeholder="K-00123" autocomplete="off">
+              <div class="form-text">По желанию. Пригодится, когда подключим справочник контрагентов Заказчика.</div>
+            </div>
+            <button type="submit" class="btn btn-primary w-100"><i class="bx bx-plus me-1"></i>Добавить</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="card mb-4">
+        <div class="card-header">
+          <h5 class="card-title mb-0"><i class="bx bx-upload me-2 text-primary"></i>Загрузить списком</h5>
+        </div>
+        <div class="card-body">
+          <form method="post" action="/correspondence/contacts">
+            {{ csrf_input(request)|safe }}
+            <input type="hidden" name="action" value="import">
+            <div class="mb-3">
+              <label class="form-label" for="k_bulk">Строка на карточку</label>
+              <textarea id="k_bulk" name="bulk" class="form-control" rows="6"
+                        placeholder="ООО «Ромашка»; ivan@romashka.ru; romashka.ru&#10;АО «Василёк»; ; vasilek.ru"></textarea>
+              <div class="form-text">Поля через «;» или табуляцию: наименование, адрес, домен. Можно вставить прямо из таблицы.</div>
+            </div>
+            <button type="submit" class="btn btn-label-primary w-100"><i class="bx bx-import me-1"></i>Загрузить</button>
+          </form>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-lg-8">
+      <div class="card">
+        <div class="card-header py-3 d-flex justify-content-between align-items-center">
+          <div>
+            <h5 class="mb-0"><i class="bx bx-buildings me-2 text-primary"></i>Контрагенты</h5>
+            <small class="text-body-secondary">К этим карточкам привязываются письма: сначала по адресу, затем по домену</small>
+          </div>
+          <a href="/correspondence/" class="btn btn-sm btn-outline-secondary">К корреспонденции</a>
+        </div>
+        <div class="card-body">
+          {% if page.items %}
+          <div class="table-responsive">
+            <table class="table table-hover align-middle">
+              <thead class="table-light">
+                <tr><th>Наименование</th><th>Адрес</th><th>Домен</th><th>Код</th><th></th></tr>
+              </thead>
+              <tbody>
+              {% for card in page.items %}
+                <tr>
+                  <td class="fw-medium">{{ card.title or '—' }}</td>
+                  <td class="text-body-secondary">{{ card.email or '—' }}</td>
+                  <td class="text-body-secondary">{{ card.domain or '—' }}</td>
+                  <td><span class="badge bg-label-secondary">{{ card.card_id }}</span></td>
+                  <td class="text-end">
+                    <form method="post" action="/correspondence/contacts" class="d-inline"
+                          onsubmit="return confirm('Удалить карточку «{{ card.title }}»? Уже привязанные письма останутся как есть.');">
+                      {{ csrf_input(request)|safe }}
+                      <input type="hidden" name="action" value="delete">
+                      <input type="hidden" name="contact_id" value="{{ card.id }}">
+                      <button type="submit" class="btn btn-icon btn-sm btn-label-danger" title="Удалить" aria-label="Удалить карточку">
+                        <i class="bx bx-trash"></i>
+                      </button>
+                    </form>
+                  </td>
+                </tr>
+              {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          {% include '_pagination.html' %}
+          {% else %}
+          <div class="text-center py-5">
+            <i class="bx bx-buildings" style="font-size:56px;color:#c7c3e0"></i>
+            <h6 class="mt-3">Карточек пока нет</h6>
+            <p class="text-body-secondary">Пока справочник пуст, письма в корреспонденции идут без контрагента.</p>
+          </div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

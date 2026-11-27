@@ -100,6 +100,15 @@
         <tr><th>Приоритет:</th><td>—</td></tr>
         <tr><th>Создана:</th><td>{{ c.created_at.strftime('%d.%m.%Y %H:%M') if c.created_at else '—' }}</td></tr>
         <tr><th>Запланирована:</th><td>{{ c.scheduled_time.strftime('%d.%m.%Y %H:%M') if c.scheduled_time else '—' }}</td></tr>
+        {% if c.repeat_rule and c.repeat_rule != 'none' %}
+        <tr><th>Повторяется:</th><td>
+          {% if c.repeat_rule == 'daily' %}ежедневно
+          {% elif c.repeat_rule == 'weekly' %}еженедельно
+          {% else %}ежемесячно{% endif %}
+          {%- if c.repeat_until %}, до {{ c.repeat_until.strftime('%d.%m.%Y %H:%M') }}{% endif %}
+          {% if c.repeat_cycle %}<div class="text-body-secondary small">Запусков позади: {{ c.repeat_cycle }}</div>{% endif %}
+        </td></tr>
+        {% endif %}
         <tr><th>Отправлена:</th><td>{{ c.sent_at.strftime('%d.%m.%Y %H:%M') if c.sent_at else '—' }}</td></tr>
         <tr><th>Пачка / интервал:</th><td>{{ c.message_count }} писем · {{ c.message_interval }} сек</td></tr>
         <tr><th>Вложений:</th><td>{{ c.attachments|length }}</td></tr>

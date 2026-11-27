@@ -5,8 +5,9 @@ iframe'ом. Обмен с ним идёт через postMessage (см. шаб�
 сохранении конструктор отдаёт HTML (`mask`) и JSON-документ (`mask_json`),
 при открытии существующего — получает `mask_json` обратно и восстанавливает вид.
 
-Шаблоны общие для всех пользователей — в схеме у ``mail_messagetemplates`` нет
-владельца, и так было в Django-версии; менять схему нельзя.
+Шаблон бывает двух уровней (ТЗ 2.5): личный — виден только своему автору, и
+общий — виден всей организации. Шаблоны, заведённые до появления уровней,
+остались без владельца и считаются общими.
 """
 
 from __future__ import annotations
@@ -16,11 +17,12 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cbmail.core.config import get_settings
 from cbmail.db.models import MessageTemplate, Profile
+from cbmail.domain.email_harden import parse_image_sizes, prepare_template_html
 from cbmail.web.deps import get_db, redirect, require_user, verify_csrf
 from cbmail.web.pagination import Page, offset, parse_page
 from cbmail.web.templating import render
@@ -31,9 +33,43 @@ _ALLOWED_IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
 _PER_PAGE = 25
 
 
-async def _get(db: AsyncSession, template_id: int) -> MessageTemplate | None:
+def _with_warnings(message: str, warnings: list[str]) -> str:
+    """Сообщение о сохранении вместе с тем, что может подвести у получателя.
+
+    Предупреждения показываются сразу после сохранения: автор шаблона ещё
+    помнит, что вставлял, и поправит за минуту, а после рассылки — поздно.
+    """
+    if not warnings:
+        return message
+    return message + " Обратите внимание: " + " ".join(warnings)
+
+
+def _visible_to(user: Profile):
+    """Условие видимости шаблона: общие плюс личные этого сотрудника (ТЗ 2.5).
+
+    Общим считается и шаблон без владельца: такими были все шаблоны до
+    появления уровней, и прятать их от людей при обновлении нельзя.
+    """
+    return or_(
+        MessageTemplate.scope == MessageTemplate.SCOPE_ORGANIZATION,
+        MessageTemplate.owner_id.is_(None),
+        MessageTemplate.owner_id == user.id,
+    )
+
+
+async def _get(db: AsyncSession, template_id: int, user: Profile) -> MessageTemplate | None:
+    """Шаблон, если он доступен этому сотруднику. Чужой личный — «не найден».
+
+    Проверка видимости живёт здесь, а не в каждом обработчике: пропустить её в
+    одном из шести маршрутов слишком легко, а цена — чужой личный шаблон,
+    открытый по прямой ссылке.
+    """
     return (
-        await db.execute(select(MessageTemplate).where(MessageTemplate.id == template_id))
+        await db.execute(
+            select(MessageTemplate).where(
+                MessageTemplate.id == template_id, _visible_to(user)
+            )
+        )
     ).scalar_one_or_none()
 
 
@@ -42,9 +78,13 @@ async def list_templates(
     request: Request, user: Profile = Depends(require_user), db: AsyncSession = Depends(get_db)
 ):
     page_no = parse_page(request.query_params.get("page"))
-    total = (await db.execute(select(func.count()).select_from(MessageTemplate))).scalar() or 0
+    visible = _visible_to(user)
+    total = (
+        await db.execute(select(func.count()).select_from(MessageTemplate).where(visible))
+    ).scalar() or 0
     rows = await db.execute(
         select(MessageTemplate)
+        .where(visible)
         .order_by(MessageTemplate.id.desc())
         .offset(offset(page_no, _PER_PAGE))
         .limit(_PER_PAGE)
@@ -70,11 +110,23 @@ async def create_template(
     name: str = Form(""),
     mask: str = Form(""),
     mask_json: str = Form(""),
+    image_sizes: str = Form(""),
+    scope: str = Form(MessageTemplate.SCOPE_ORGANIZATION),
 ):
-    template = MessageTemplate(name=name.strip() or "Без названия", mask=mask, mask_json=mask_json)
+    mask, warnings = prepare_template_html(mask, mask_json, parse_image_sizes(image_sizes))
+    personal = scope == MessageTemplate.SCOPE_USER
+    template = MessageTemplate(
+        name=name.strip() or "Без названия",
+        mask=mask,
+        mask_json=mask_json,
+        scope=MessageTemplate.SCOPE_USER if personal else MessageTemplate.SCOPE_ORGANIZATION,
+        # Владелец проставляется и общему шаблону: по нему видно, кто его
+        # завёл. Видимость определяет ``scope``, а не наличие владельца.
+        owner_id=user.id,
+    )
     db.add(template)
     await db.commit()
-    return redirect("/templates/", ok="Шаблон создан.")
+    return redirect("/templates/", ok=_with_warnings("Шаблон создан.", warnings))
 
 
 @router.get("/{template_id}")
@@ -84,7 +136,7 @@ async def template_detail(
     user: Profile = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    template = await _get(db, template_id)
+    template = await _get(db, template_id, user)
     if template is None:
         return redirect("/templates/", err="Шаблон не найден.")
     return render(request, "templates/detail.html", {"template": template})
@@ -97,7 +149,7 @@ async def template_content(
     db: AsyncSession = Depends(get_db),
 ):
     """HTML и JSON шаблона — для подстановки в кампанию и загрузки в редактор."""
-    template = await _get(db, template_id)
+    template = await _get(db, template_id, user)
     if template is None:
         return JSONResponse({"error": "not found"}, status_code=404)
     return JSONResponse(
@@ -112,7 +164,7 @@ async def edit_template(
     user: Profile = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    template = await _get(db, template_id)
+    template = await _get(db, template_id, user)
     if template is None:
         return redirect("/templates/", err="Шаблон не найден.")
     return render(
@@ -131,15 +183,27 @@ async def update_template(
     name: str = Form(""),
     mask: str = Form(""),
     mask_json: str = Form(""),
+    image_sizes: str = Form(""),
+    scope: str = Form(MessageTemplate.SCOPE_ORGANIZATION),
 ):
-    template = await _get(db, template_id)
+    template = await _get(db, template_id, user)
     if template is None:
         return redirect("/templates/", err="Шаблон не найден.")
+    mask, warnings = prepare_template_html(mask, mask_json, parse_image_sizes(image_sizes))
     template.name = name.strip() or "Без названия"
     template.mask = mask
     template.mask_json = mask_json
+    template.scope = (
+        MessageTemplate.SCOPE_USER
+        if scope == MessageTemplate.SCOPE_USER
+        else MessageTemplate.SCOPE_ORGANIZATION
+    )
+    if template.owner_id is None:
+        # Старый шаблон без владельца: делая его личным, нужно указать чьим,
+        # иначе он остался бы виден всем вопреки выбранному уровню.
+        template.owner_id = user.id
     await db.commit()
-    return redirect("/templates/", ok="Шаблон обновлён.")
+    return redirect("/templates/", ok=_with_warnings("Шаблон обновлён.", warnings))
 
 
 @router.post("/{template_id}/copy", dependencies=[Depends(verify_csrf)])
@@ -148,13 +212,17 @@ async def copy_template(
     user: Profile = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    template = await _get(db, template_id)
+    template = await _get(db, template_id, user)
     if template is None:
         return redirect("/templates/", err="Шаблон не найден.")
     copy = MessageTemplate(
         name=f"{template.name or 'Без названия'} (копия)",
         mask=template.mask,
         mask_json=template.mask_json,
+        # Копия достаётся тому, кто её сделал, и начинает жизнь личной: копируют
+        # обычно чтобы переделать под себя, а не чтобы завести второй общий.
+        scope=MessageTemplate.SCOPE_USER,
+        owner_id=user.id,
     )
     db.add(copy)
     await db.commit()
@@ -167,7 +235,11 @@ async def delete_template(
     user: Profile = Depends(require_user),
     db: AsyncSession = Depends(get_db),
 ):
-    await db.execute(delete(MessageTemplate).where(MessageTemplate.id == template_id))
+    # Отбор по видимости обязателен: без него прямой POST удалял бы чужой
+    # личный шаблон, который человеку даже не показывали.
+    await db.execute(
+        delete(MessageTemplate).where(MessageTemplate.id == template_id, _visible_to(user))
+    )
     await db.commit()
     return redirect("/templates/", ok="Шаблон удалён.")
 

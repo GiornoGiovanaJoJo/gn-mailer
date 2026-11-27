@@ -1,6 +1,6 @@
 [project]
 name = "cbmail"
-version = "1.0.0"
+version = "1.1.0"
 description = "Почтовая рассылка: FastAPI + SQLAlchemy. Замена Django-версии."
 requires-python = ">=3.10"
 

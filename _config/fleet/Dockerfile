@@ -8,7 +8,7 @@ FROM docker:27-cli AS docker
 FROM python:3.12-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates \
+    && apt-get install -y --no-install-recommends git openssh-client ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     # Каталог деплоя принадлежит пользователю хоста — без этого git откажется
     # с ним работать («dubious ownership»).

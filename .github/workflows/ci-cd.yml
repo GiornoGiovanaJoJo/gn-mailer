@@ -106,3 +106,36 @@ jobs:
           done
           echo "health не поднялся до 200"; docker logs cbmail-web --tail 30; exit 1
           REMOTE
+
+      # Агент обновлений Gravity RPA (см. app/docs/FLEET.md). Подключается сам:
+      # секрет подключения и ключ развёртывания (только чтение этого репо)
+      # уезжают на сервер через stdin ssh, руками на сервере ничего не вводится.
+      # Сбой здесь не валит деплой: рассыльщик уже обновлён и работает, а
+      # подключение повторится на следующей выкатке.
+      - name: Агент обновлений Gravity
+        continue-on-error: true
+        env:
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
+          HOST: ${{ secrets.SSH_HOST }}
+          PORT: ${{ secrets.SSH_PORT }}
+          USER: ${{ secrets.SSH_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH || '/opt/emails-code' }}
+          FLEET_ENROLL_SECRET: ${{ secrets.FLEET_ENROLL_SECRET }}
+          FLEET_DEPLOY_KEY: ${{ secrets.FLEET_DEPLOY_KEY }}
+        run: |
+          if [ -z "$FLEET_ENROLL_SECRET" ]; then
+            echo "Секрет FLEET_ENROLL_SECRET не задан — агент обновлений не подключается."
+            exit 0
+          fi
+          ssh_run() {
+            sshpass -e ssh -p "$PORT" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+              -o ConnectTimeout=120 -o ServerAliveInterval=30 "$USER@$HOST" "$@"
+          }
+          printf '%s' "$FLEET_ENROLL_SECRET" \
+            | ssh_run "mkdir -p '$DEPLOY_PATH/.fleet' && umask 077 && cat > '$DEPLOY_PATH/.fleet/enroll.secret'"
+          if [ -n "$FLEET_DEPLOY_KEY" ]; then
+            printf '%s\n' "$FLEET_DEPLOY_KEY" \
+              | ssh_run "umask 077 && cat > '$DEPLOY_PATH/.fleet/deploy_key'"
+          fi
+          ssh_run "DEPLOY_PATH='$DEPLOY_PATH' bash '$DEPLOY_PATH/_config/fleet/connect.sh' \
+            docker-compose.cbmail.yaml gn-mailer gn-mailer GiornoGiovanaJoJo/gn-mailer cbmail-fleet-agent"

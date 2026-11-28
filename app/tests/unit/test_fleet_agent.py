@@ -291,3 +291,35 @@ def test_signature_from_gravity_is_accepted() -> None:
         now=1795896060,
     )
     assert accepted.action == "restart"
+
+
+def test_connection_read_from_fleet_env_file(tmp_path: Path) -> None:
+    """Токен и ключ деплой кладёт в .fleet/agent.env — агент берёт их оттуда."""
+    (tmp_path / ".fleet").mkdir()
+    (tmp_path / ".fleet" / "agent.env").write_text(
+        "# от деплоя\nFLEET_ENABLED=1\nFLEET_URL=https://crm.example\nFLEET_TOKEN=mft_1\n"
+        f"FLEET_NODE_ID={NODE}\nFLEET_PUBKEY={PUB.hex()}\nмусор\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".fleet" / "deploy_key").write_text("ключ")
+    cfg = fa.AgentConfig.from_env({"DEPLOY_PATH": str(tmp_path), "FLEET_SERVICES": "web", "FLEET_TOKEN": ""})
+    assert cfg.enabled and cfg.token == "mft_1" and cfg.node_id == NODE
+    assert cfg.problems() == []
+    assert cfg.deploy_key == tmp_path / ".fleet" / "deploy_key"
+    # Окружение контейнера главнее файла.
+    assert fa.AgentConfig.from_env({"DEPLOY_PATH": str(tmp_path), "FLEET_TOKEN": "mft_env"}).token == "mft_env"
+
+
+def test_update_through_mirror_uses_deploy_key(tmp_path: Path) -> None:
+    (tmp_path / ".fleet").mkdir()
+    (tmp_path / ".fleet" / "deploy_key").write_text("ключ")
+    cfg = _config(tmp_path, FLEET_GIT_URL="git@github.com:o/r.git")
+    runner = FakeRunner()
+    executor = fa.Executor(cfg, fa.AgentState(path=tmp_path / "s.json"), runner)
+    # Поддельный git архива не создаёт, распаковка падает — важно лишь, какие
+    # команды и с каким ключом звались.
+    with pytest.raises((OSError, tarfile.TarError)):
+        executor._fetch_mirror("v1.1.0")
+    clone = runner.calls[0]
+    assert clone[:2] == ("git", "-c") and "clone" in clone and "--mirror" in clone
+    assert str(tmp_path / ".fleet" / "deploy_key") in clone[2]

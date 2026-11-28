@@ -32,43 +32,27 @@
 но не запускается. В Gravity этот узел отмечен как «офлайн-поставка» — с
 кнопкой перехода к артефакту поставки в GitHub Actions.
 
-## Как подключить узел
+## Как подключается узел
 
-1. **Gravity (один раз).** Сгенерировать ключ подписи:
-   `npx tsx scripts/mailer-fleet-keygen.ts` в каталоге `server`. Строку
-   `MAILER_FLEET_SIGNING_KEY=…` — в `.env` сервера Gravity, перезапустить.
-   Открытый ключ `FLEET_PUBKEY=…` показан и в интерфейсе.
-2. **Gravity.** «Рассыльщики → Добавить», затем «Выдать токен». Токен
-   показывается один раз; там же — готовый блок переменных для `.env`.
-3. **Сервер рассыльщика.** В `.env` рядом с docker-compose:
+Сам, при деплое — на сервере ничего вводить не нужно.
 
-   ```
-   FLEET_ENABLED=1
-   FLEET_URL=https://<адрес Gravity>
-   FLEET_TOKEN=mft_…            # из шага 2
-   FLEET_NODE_ID=…              # id узла, из шага 2
-   FLEET_PUBKEY=…               # 64 hex-символа, из шага 1
-   FLEET_CLEAN_PATHS=/opt/rassilka/.fleet/backups   # через запятую; пусто — чистить нечего
-   FLEET_REPO=GiornoGiovanaJoJo/rassilkaklient42k   # для обновления без git
-   FLEET_GITHUB_TOKEN=github_pat_…                  # fine-grained, только Contents: read
-   # FLEET_DEPLOY_PATH=/opt/rassilka                # если каталог деплоя другой
-   ```
+1. В секретах репозитория рассыльщика лежат `FLEET_ENROLL_SECRET` (секрет
+   подключения) и `FLEET_DEPLOY_KEY` (ключ развёртывания этого репозитория,
+   только чтение — по нему агент берёт код для «Обновить»).
+2. Шаг деплоя «Агент обновлений Gravity» передаёт их на сервер через stdin
+   ssh и запускает `_config/fleet/connect.sh`. Скрипт, если на сервере ещё
+   нет токена, обменивает секрет в Gravity (`/api/mailer-fleet/agent/enroll`)
+   на токен агента, id узла и открытый ключ, пишет их в
+   `<каталог деплоя>/.fleet/agent.env`, удаляет секрет с диска и поднимает
+   агента профилем `fleet`.
+3. Gravity хранит только sha256 секрета (`MAILER_FLEET_ENROLL_SHA256` в её
+   deploy.yml); ключ подписи заданий её деплой создаёт на своём сервере сам.
 
-   Код на серверы выкладывается архивом (не `git clone`), поэтому новую
-   версию агент скачивает архивом из GitHub — для этого `FLEET_REPO` и
-   токен только на чтение. Если каталог деплоя — git-клон, они не нужны.
-4. **Запуск агента:**
+Узел появляется в «Рассыльщиках» с первой выкаткой и через минуту становится
+«в сети». Журнал агента: `docker logs <имя>-fleet-agent`.
 
-   ```
-   docker compose --profile fleet up -d fleet-agent        # 42k
-   docker compose -f docker-compose.cbmail.yaml --profile fleet up -d fleet-agent   # gn-mailer
-   ```
-
-   Через минуту узел в Gravity станет «в сети». Журнал агента:
-   `docker logs <имя>-fleet-agent`.
-
-Отключить агента: `docker compose --profile fleet stop fleet-agent` или
-«Перевыпустить токен» в Gravity — старый токен перестаёт работать сразу.
+Отключить агента: «Перевыпустить токен» в Gravity (старый перестаёт работать
+сразу) или удалить секрет `FLEET_ENROLL_SECRET` и `.fleet/agent.env`.
 
 ## Резервные копии
 

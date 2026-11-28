@@ -84,11 +84,23 @@ class AgentConfig:
     repo: str
     github_token: str
     deploy_items: tuple[str, ...]
+    git_url: str = ""
+    deploy_key: Path | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> AgentConfig:
         env = dict(os.environ if env is None else env)
         deploy_path = Path(env.get("DEPLOY_PATH") or "/opt/app")
+        # Подключение (токен, id узла, ключ) деплой кладёт в .fleet/agent.env
+        # каталога деплоя, а не в .env приложения: у 42k .env пересобирается
+        # из секрета на каждой выкатке и стёр бы его. Окружение контейнера
+        # главнее файла — им удобно переопределить значение для отладки.
+        env_file = Path(env.get("FLEET_ENV_FILE") or deploy_path / ".fleet" / "agent.env")
+        for key, value in read_env_file(env_file).items():
+            if not env.get(key):
+                env[key] = value
+        state_dir = Path(env.get("FLEET_STATE_DIR") or deploy_path / ".fleet")
+        key_path = Path(env.get("FLEET_DEPLOY_KEY") or state_dir / "deploy_key")
         key_hex = (env.get("FLEET_PUBKEY") or "").strip()
         try:
             public_key = bytes.fromhex(key_hex) if key_hex else b""
@@ -106,10 +118,12 @@ class AgentConfig:
             clean_paths=tuple(Path(p.strip()) for p in (env.get("FLEET_CLEAN_PATHS") or "").split(",") if p.strip()),
             health_url=env.get("FLEET_HEALTH_URL") or "http://127.0.0.1:8002/health",
             interval=max(15, int(env.get("FLEET_INTERVAL") or 60)),
-            state_dir=Path(env.get("FLEET_STATE_DIR") or deploy_path / ".fleet"),
+            state_dir=state_dir,
             repo=env.get("FLEET_REPO") or "",
             github_token=env.get("FLEET_GITHUB_TOKEN") or "",
             deploy_items=tuple((env.get("FLEET_DEPLOY_ITEMS") or "app _config _static docker-compose.yaml").split()),
+            git_url=env.get("FLEET_GIT_URL") or "",
+            deploy_key=key_path if key_path.is_file() else None,
         )
 
     def problems(self) -> list[str]:
@@ -126,6 +140,24 @@ class AgentConfig:
         if not self.services:
             out.append("не задан FLEET_SERVICES — какие сервисы compose перезапускать")
         return out
+
+
+def read_env_file(path: Path) -> dict[str, str]:
+    """Строки KEY=VALUE; пустые, комментарии и мусор пропускаются."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+            out[key] = value.strip().strip('"').strip("'")
+    return out
 
 
 # --- Проверка задания ---------------------------------------------------------------
@@ -450,8 +482,14 @@ class Executor:
             target = f"origin/{ref}" if ref in ("main", "master") else ref
             self._cmd("git", "checkout", "--detach", target)
             return
+        if self.config.git_url and self.config.deploy_key:
+            self._fetch_mirror(ref)
+            return
         if not self.config.repo or not self.config.github_token:
-            raise RuntimeError("для обновления без git нужны FLEET_REPO и FLEET_GITHUB_TOKEN")
+            raise RuntimeError(
+                "для обновления без git нужен ключ развёртывания (FLEET_GIT_URL и .fleet/deploy_key) "
+                "или FLEET_REPO с FLEET_GITHUB_TOKEN"
+            )
         url = f"https://api.github.com/repos/{self.config.repo}/tarball/{ref}"
         request = urllib.request.Request(
             url,
@@ -462,6 +500,38 @@ class Executor:
             with urllib.request.urlopen(request, timeout=300) as resp, archive.open("wb") as out:
                 shutil.copyfileobj(resp, out)
             _extract(archive, self.config.deploy_path, self.config.deploy_items, strip_root=True)
+        self._say(f"код версии {ref} разложен в {self.config.deploy_path}")
+
+
+    def _fetch_mirror(self, ref: str) -> None:
+        """Код версии через зеркало репозитория по ключу развёртывания.
+
+        Ключ — только на чтение и только к этому репозиторию: в отличие от
+        личного токена GitHub, его утечка не открывает ничего, кроме кода,
+        который и так стоит на сервере. Зеркало держится в .fleet и при каждом
+        обновлении лишь догружает новое.
+        """
+        mirror = self.config.state_dir / "mirror.git"
+        known_hosts = self.config.state_dir / "known_hosts"
+        ssh = (
+            f"ssh -i {self.config.deploy_key} -o IdentitiesOnly=yes "
+            f"-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={known_hosts}"
+        )
+        if not (mirror / "HEAD").exists():
+            self._cmd("git", "-c", f"core.sshCommand={ssh}", "clone", "--mirror", self.config.git_url, str(mirror))
+        else:
+            self._cmd("git", "-c", f"core.sshCommand={ssh}", f"--git-dir={mirror}", "remote", "update", "--prune")
+        code, listing = self.run(
+            ("git", f"--git-dir={mirror}", "ls-tree", "--name-only", ref), self.config.deploy_path
+        )
+        if code != 0:
+            raise RuntimeError(f"версии {ref} нет в репозитории")
+        present = set(listing.split())
+        items = [item for item in self.config.deploy_items if item in present]
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "release.tar.gz"
+            self._cmd("git", f"--git-dir={mirror}", "archive", "--format=tar.gz", "-o", str(archive), ref, "--", *items)
+            _extract(archive, self.config.deploy_path, self.config.deploy_items)
         self._say(f"код версии {ref} разложен в {self.config.deploy_path}")
 
 

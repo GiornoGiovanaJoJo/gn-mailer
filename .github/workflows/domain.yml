@@ -69,7 +69,7 @@ jobs:
           # Let's Encrypt проверяет домен по HTTP сам. Если домен приходит не на
           # этот сервер, лучше упасть здесь понятно, чем тратить лимит попыток.
           for n in $NAMES; do
-            GOT=$(curl -sS -m 20 "http://$n/.well-known/acme-challenge/ci-$TOKEN" || true)
+            GOT=$(curl -sSL -m 20 "http://$n/.well-known/acme-challenge/ci-$TOKEN" || true)
             if [ "$GOT" = "$TOKEN" ]; then
               echo "$n приходит на этот сервер, ок"
             else

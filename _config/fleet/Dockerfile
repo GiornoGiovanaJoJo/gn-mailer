@@ -21,4 +21,4 @@ RUN pip install --no-cache-dir "cryptography==44.0.0"
 
 COPY app/cbmail/fleet_agent.py /agent/fleet_agent.py
 WORKDIR /agent
-CMD ["python", "fleet_agent.py"]
+CMD ["python", "/agent/fleet_agent.py"]

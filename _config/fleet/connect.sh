@@ -56,7 +56,9 @@ fi
 
 docker compose -f "$COMPOSE_FILE_NAME" --profile fleet up -d --build fleet-agent || exit 1
 sleep 10
-if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" != "true" ]; then
+# «Запущен» мало: контейнер с restart: unless-stopped падает и встаёт снова и
+# между падениями тоже выглядит запущенным. Перезапуск за 10 секунд — это сбой.
+if [ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null)" != "true" ]   || [ "$(docker inspect -f '{{.RestartCount}}' "$CONTAINER" 2>/dev/null)" != "0" ]; then
   echo "Агент не запустился:"
   docker logs --tail 30 "$CONTAINER" 2>&1
   exit 1

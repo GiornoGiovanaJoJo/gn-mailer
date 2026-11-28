@@ -84,6 +84,23 @@ install_conf() {
   $SUDO systemctl reload nginx 2>/dev/null || $SUDO nginx -s reload
 }
 
+
+diagnose() {
+  echo "=== Диагностика ==="
+  echo "--- кто слушает 80/443 ---"
+  $SUDO ss -ltnp 2>/dev/null | grep -E ':(80|443)\s' || true
+  echo "--- docker-контейнеры с портами 80/443 ---"
+  $SUDO docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null | grep -E ':(80|443)->' || echo "нет"
+  echo "--- nginx -T: listen / server_name / ssl_certificate / include ---"
+  $SUDO nginx -T 2>/dev/null | grep -nE '^# configuration file|listen|server_name|ssl_certificate |include' | head -80 || true
+  echo "--- локально: http и https с Host: $DOMAIN ---"
+  curl -s -o /dev/null -w 'http://127.0.0.1 → %{http_code} %{redirect_url}\n' -H "Host: $DOMAIN" http://127.0.0.1/ || true
+  curl -sk -o /tmp/diag443.html -w 'https://127.0.0.1 → %{http_code} %{redirect_url}\n' --resolve "$DOMAIN:443:127.0.0.1" "https://$DOMAIN/" || true
+  grep -o '<title>[^<]*' /tmp/diag443.html 2>/dev/null || true
+  echo | openssl s_client -servername "$DOMAIN" -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -subject -dates 2>/dev/null || echo "на 127.0.0.1:443 TLS не отвечает"
+  $SUDO ls -la /etc/letsencrypt/live/ 2>/dev/null || true
+}
+
 $SUDO mkdir -p /var/www/certbot/.well-known/acme-challenge
 CERT="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
 
@@ -109,6 +126,7 @@ CONF
     printf '%s' "$TOKEN" | $SUDO tee "/var/www/certbot/.well-known/acme-challenge/ci-$TOKEN" >/dev/null
   fi
   echo "nginx: HTTP-часть готова"
+  diagnose
   exit 0
 fi
 

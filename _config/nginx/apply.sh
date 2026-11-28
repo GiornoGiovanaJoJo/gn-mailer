@@ -1,5 +1,11 @@
 #!/bin/bash
-# Выполняется НА СЕРВЕРЕ из workflow «Domain». Аргументы: домен, имена через пробел.
+# Выполняется НА СЕРВЕРЕ из workflow «Domain».
+# Аргументы: фаза (http | tls), домен, имена через пробел, [токен проверки].
+#   http — конфиг, который отвечает на 80-м порту, и файл-метка: workflow
+#          забирает её по http://домен/ и так убеждается, что домен приходит
+#          именно на этот сервер (IP из SSH_HOST для этого не годится: у VPS
+#          Jino SSH идёт через другой адрес и порт);
+#   tls  — сертификат и итоговый конфиг.
 # Порядок важен:
 #   1) временный HTTP-конфиг (только ACME + прокси), чтобы certbot мог пройти
 #      проверку, даже если сертификата ещё нет — с несуществующим ssl_certificate
@@ -10,8 +16,10 @@
 # все сайты сервера при reload.
 set -euo pipefail
 
-DOMAIN="$1"
-NAMES="$2"
+PHASE="$1"
+DOMAIN="$2"
+NAMES="$3"
+TOKEN="${4:-}"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 TARGET="/etc/nginx/conf.d/00-$DOMAIN.conf"
 
@@ -45,14 +53,17 @@ install_conf() {
   $SUDO systemctl reload nginx 2>/dev/null || $SUDO nginx -s reload
 }
 
-$SUDO mkdir -p /var/www/certbot
-
+$SUDO mkdir -p /var/www/certbot/.well-known/acme-challenge
 CERT="/etc/letsencrypt/live/$DOMAIN/fullchain.pem"
 
-# 1) Временный HTTP-конфиг — только если сертификата ещё нет.
-if ! $SUDO test -f "$CERT"; then
-  BOOT="$(mktemp)"
-  cat > "$BOOT" <<CONF
+if [ "$PHASE" = "http" ]; then
+  if $SUDO test -f "$CERT"; then
+    # Сертификат уже есть — сразу итоговый конфиг.
+    install_conf "$DIR/site.conf"
+  else
+    # Временный HTTP-конфиг: с несуществующим ssl_certificate nginx не стартует.
+    BOOT="$(mktemp)"
+    cat > "$BOOT" <<CONF
 server {
     listen 80;
     listen [::]:80;
@@ -61,11 +72,20 @@ server {
     location / { proxy_pass http://127.0.0.1:8002; proxy_set_header Host \$host; }
 }
 CONF
-  install_conf "$BOOT"
+    install_conf "$BOOT"
+  fi
+  if [ -n "$TOKEN" ]; then
+    printf '%s' "$TOKEN" | $SUDO tee "/var/www/certbot/.well-known/acme-challenge/ci-$TOKEN" >/dev/null
+  fi
+  echo "nginx: HTTP-часть готова"
+  exit 0
 fi
 
-# 2) Сертификат. --keep-until-expiring: живой не перевыпускается (лимиты LE),
-#    --expand: добавит www к уже существующему сертификату без него.
+# Фаза tls. Метки прошлых проверок больше не нужны.
+$SUDO find /var/www/certbot/.well-known/acme-challenge -name 'ci-*' -delete 2>/dev/null || true
+
+# --keep-until-expiring: живой не перевыпускается (лимиты LE),
+# --expand: добавит www к уже существующему сертификату без него.
 CERT_ARGS=""
 for n in $NAMES; do CERT_ARGS="$CERT_ARGS -d $n"; done
 $SUDO certbot certonly --webroot -w /var/www/certbot \
@@ -74,6 +94,5 @@ $SUDO certbot certonly --webroot -w /var/www/certbot \
   --keep-until-expiring --expand \
   --deploy-hook "systemctl reload nginx"
 
-# 3) Итоговый конфиг.
 install_conf "$DIR/site.conf"
 echo "nginx: $TARGET установлен и перезагружен"

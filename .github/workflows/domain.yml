@@ -48,24 +48,9 @@ jobs:
       - name: Установка sshpass
         run: sudo apt-get update -qq && sudo apt-get install -y -qq sshpass dnsutils
 
-      - name: DNS указывает на сервер?
-        # Let's Encrypt проверяет домен по HTTP сам: если A-запись ещё смотрит
-        # не туда, лучше упасть здесь понятно, чем тратить лимит попыток.
-        run: |
-          SERVER_IP=$(dig +short "$HOST" A | tail -1)
-          [ -z "$SERVER_IP" ] && SERVER_IP="$HOST"
-          for NAME in "$DOMAIN" $([ "$WITH_WWW" = "true" ] && echo "www.$DOMAIN"); do
-            GOT=$(dig +short @8.8.8.8 "$NAME" A | tail -1)
-            if [ "$GOT" = "$SERVER_IP" ]; then
-              echo "$NAME → сервер, ок"
-            else
-              echo "::error::$NAME указывает не на сервер (получено: ${GOT:-нет ответа})"
-              exit 1
-            fi
-          done
-
       - name: Конфиг nginx и сертификат
         run: |
+          echo "DNS: $DOMAIN → $(dig +short @8.8.8.8 "$DOMAIN" A | tail -1)"
           NAMES="$DOMAIN"
           [ "$WITH_WWW" = "true" ] && NAMES="$DOMAIN www.$DOMAIN"
           mkdir -p out
@@ -75,9 +60,25 @@ jobs:
           echo "--- итоговый конфиг ---"; cat out/site.conf
 
           SSH="sshpass -e ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=120 -o ServerAliveInterval=30"
-          REMOTE_DIR="/tmp/domain-$DOMAIN"
-          tar czf - -C out . | $SSH "$USER@$HOST" "rm -rf '$REMOTE_DIR' && mkdir -p '$REMOTE_DIR' && tar xzf - -C '$REMOTE_DIR'"
-          $SSH "$USER@$HOST" "bash '$REMOTE_DIR/apply.sh' '$DOMAIN' '$NAMES'; rc=\$?; rm -rf '$REMOTE_DIR'; exit \$rc"
+          R="/tmp/domain-$DOMAIN"
+          tar czf - -C out . | $SSH "$USER@$HOST" "rm -rf '$R' && mkdir -p '$R' && tar xzf - -C '$R'"
+
+          TOKEN=$(openssl rand -hex 16)
+          $SSH "$USER@$HOST" "bash '$R/apply.sh' http '$DOMAIN' '$NAMES' '$TOKEN'"
+
+          # Let's Encrypt проверяет домен по HTTP сам. Если домен приходит не на
+          # этот сервер, лучше упасть здесь понятно, чем тратить лимит попыток.
+          for n in $NAMES; do
+            GOT=$(curl -sS -m 20 "http://$n/.well-known/acme-challenge/ci-$TOKEN" || true)
+            if [ "$GOT" = "$TOKEN" ]; then
+              echo "$n приходит на этот сервер, ок"
+            else
+              echo "::error::$n приходит не на сервер из SSH_HOST (метка не найдена). Проверьте A-запись."
+              exit 1
+            fi
+          done
+
+          $SSH "$USER@$HOST" "bash '$R/apply.sh' tls '$DOMAIN' '$NAMES'; rc=\$?; rm -rf '$R'; exit \$rc"
 
       - name: Проверка
         run: |

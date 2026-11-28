@@ -27,6 +27,31 @@ SUDO=""
 [ "$(id -u)" -eq 0 ] || SUDO="sudo"
 export DEBIAN_FRONTEND=noninteractive
 
+# Место на диске. На этом сервере диск забивался кэшем сборки Docker до нуля,
+# и apt не мог даже обновить списки пакетов. Чистим только то, что пересоздаётся
+# само: кэш сборки, «висячие» образы без тега, кэш apt, старые журналы. Тома с
+# данными и образы работающих контейнеров не трогаются.
+free_mb() { df -Pm / | awk 'NR==2 {print $4}'; }
+echo "Свободно на /: $(free_mb) МБ"
+if [ "$(free_mb)" -lt 2048 ]; then
+  # Не чистим кэш сборки под идущим деплоем — подождём его (до 15 минут).
+  for i in $(seq 1 90); do
+    pgrep -f "docker-compose.cbmail.yaml build" >/dev/null 2>&1 || break
+    [ "$i" = 1 ] && echo "Идёт сборка образа — жду её завершения"
+    sleep 10
+  done
+  echo "Места мало — чищу кэш сборки Docker, висячие образы, кэш apt и журналы"
+  if command -v docker >/dev/null 2>&1; then
+    $SUDO docker builder prune -af >/dev/null 2>&1 || true
+    $SUDO docker image prune -f >/dev/null 2>&1 || true
+  fi
+  $SUDO apt-get clean || true
+  $SUDO journalctl --vacuum-size=200M >/dev/null 2>&1 || true
+  echo "Свободно на / после очистки: $(free_mb) МБ"
+  echo "Крупнейшее на диске:"
+  $SUDO du -xh --max-depth=2 / 2>/dev/null | sort -rh | head -12 || true
+fi
+
 if ! command -v nginx >/dev/null 2>&1; then
   $SUDO apt-get update -qq && $SUDO apt-get install -y -qq nginx
 fi

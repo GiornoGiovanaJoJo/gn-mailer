@@ -1,0 +1,100 @@
+name: Domain
+
+# Домен pm-marketing.ru → GN Mailer: конфиг nginx + сертификат Let's Encrypt.
+# Всё делается отсюда, на сервер руками ничего не вводится.
+#
+# Запускается сам при изменении конфига или этого файла в main, а также
+# вручную (Actions → Domain → Run workflow). Повторный запуск безопасен:
+# живой сертификат не перевыпускается, конфиг приводится к виду из репозитория.
+#
+# Нужны те же секреты, что у деплоя: SSH_HOST, SSH_PORT, SSH_USER, SSH_PASSWORD.
+# До запуска A-записи домена и www должны указывать на сервер.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "_config/nginx/**"
+      - ".github/workflows/domain.yml"
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: "Домен (кириллический — в punycode)"
+        required: true
+        default: "pm-marketing.ru"
+      with_www:
+        description: "Добавить www-поддомен"
+        type: boolean
+        default: true
+
+concurrency:
+  group: domain-${{ github.event.inputs.domain || 'pm-marketing.ru' }}
+  cancel-in-progress: false
+
+jobs:
+  domain:
+    name: nginx + TLS
+    runs-on: ubuntu-latest
+    env:
+      SSHPASS: ${{ secrets.SSH_PASSWORD }}
+      HOST: ${{ secrets.SSH_HOST }}
+      PORT: ${{ secrets.SSH_PORT || '22' }}
+      USER: ${{ secrets.SSH_USER }}
+      DOMAIN: ${{ github.event.inputs.domain || 'pm-marketing.ru' }}
+      WITH_WWW: ${{ github.event.inputs.with_www || 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установка sshpass
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sshpass dnsutils
+
+      - name: DNS указывает на сервер?
+        # Let's Encrypt проверяет домен по HTTP сам: если A-запись ещё смотрит
+        # не туда, лучше упасть здесь понятно, чем тратить лимит попыток.
+        run: |
+          SERVER_IP=$(dig +short "$HOST" A | tail -1)
+          [ -z "$SERVER_IP" ] && SERVER_IP="$HOST"
+          for NAME in "$DOMAIN" $([ "$WITH_WWW" = "true" ] && echo "www.$DOMAIN"); do
+            GOT=$(dig +short @8.8.8.8 "$NAME" A | tail -1)
+            if [ "$GOT" = "$SERVER_IP" ]; then
+              echo "$NAME → сервер, ок"
+            else
+              echo "::error::$NAME указывает не на сервер (получено: ${GOT:-нет ответа})"
+              exit 1
+            fi
+          done
+
+      - name: Конфиг nginx и сертификат
+        run: |
+          NAMES="$DOMAIN"
+          [ "$WITH_WWW" = "true" ] && NAMES="$DOMAIN www.$DOMAIN"
+          mkdir -p out
+          sed -e "s/__DOMAIN__/$DOMAIN/g" -e "s/__SERVER_NAMES__/$NAMES/g" \
+            _config/nginx/site.conf.template > out/site.conf
+          cp _config/nginx/apply.sh out/apply.sh
+          echo "--- итоговый конфиг ---"; cat out/site.conf
+
+          SSH="sshpass -e ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=120 -o ServerAliveInterval=30"
+          REMOTE_DIR="/tmp/domain-$DOMAIN"
+          tar czf - -C out . | $SSH "$USER@$HOST" "rm -rf '$REMOTE_DIR' && mkdir -p '$REMOTE_DIR' && tar xzf - -C '$REMOTE_DIR'"
+          $SSH "$USER@$HOST" "bash '$REMOTE_DIR/apply.sh' '$DOMAIN' '$NAMES'; rc=\$?; rm -rf '$REMOTE_DIR'; exit \$rc"
+
+      - name: Проверка
+        run: |
+          echo "=== http (ожидается 301 на https) ==="
+          curl -sS -o /dev/null -w '%{http_code} -> %{redirect_url}\n' "http://$DOMAIN/" || true
+          echo "=== https ==="
+          BODY=$(curl -sS -L "https://$DOMAIN/" || true)
+          CODE=$(curl -sS -o /dev/null -w '%{http_code}' -L "https://$DOMAIN/" || echo 000)
+          echo "https://$DOMAIN/ → $CODE"
+          echo | openssl s_client -servername "$DOMAIN" -connect "$DOMAIN:443" 2>/dev/null \
+            | openssl x509 -noout -subject -issuer -dates || true
+          if echo "$BODY" | grep -qi "Welcome to nginx"; then
+            echo "::error::Домен всё ещё отдаёт страницу nginx по умолчанию"
+            exit 1
+          fi
+          if [ "$CODE" != "200" ]; then
+            echo "::error::Домен отвечает $CODE вместо 200"
+            exit 1
+          fi
+          echo "Домен открывает GN Mailer."

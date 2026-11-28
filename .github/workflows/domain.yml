@@ -82,7 +82,7 @@ jobs:
 
       - name: Проверка
         run: |
-          echo "=== http (ожидается 301 на https) ==="
+          echo "=== http ==="
           curl -sS -o /dev/null -w '%{http_code} -> %{redirect_url}\n' "http://$DOMAIN/" || true
           echo "=== https ==="
           BODY=$(curl -sS -L --retry 4 --retry-delay 5 --retry-all-errors "https://$DOMAIN/" || true)

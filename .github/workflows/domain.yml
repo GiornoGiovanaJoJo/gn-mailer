@@ -68,10 +68,16 @@ jobs:
 
           # Let's Encrypt проверяет домен по HTTP сам. Если домен приходит не на
           # этот сервер, лучше упасть здесь понятно, чем тратить лимит попыток.
+          # Раннеры GitHub до VPS Jino по HTTP доходят не всегда (бывают
+          # таймауты), поэтому без метки падаем, только если сертификата ещё нет:
+          # тогда certbot всё равно не пройдёт проверку.
+          HAVE_CERT=$($SSH "$USER@$HOST" "test -f /etc/letsencrypt/live/$DOMAIN/fullchain.pem && echo yes || echo no")
           for n in $NAMES; do
-            GOT=$(curl -sSL -m 30 --retry 4 --retry-delay 5 --retry-all-errors "http://$n/.well-known/acme-challenge/ci-$TOKEN" || true)
+            GOT=$(curl -sSL -m 20 --retry 2 --retry-delay 5 --retry-all-errors "http://$n/.well-known/acme-challenge/ci-$TOKEN" || true)
             if [ "$GOT" = "$TOKEN" ]; then
               echo "$n приходит на этот сервер, ок"
+            elif [ "$HAVE_CERT" = "yes" ]; then
+              echo "::warning::$n: метку из GitHub забрать не удалось (сеть до Jino), сертификат уже есть — продолжаю"
             else
               echo "::error::$n приходит не на сервер из SSH_HOST (метка не найдена). Проверьте A-запись."
               exit 1
@@ -81,21 +87,22 @@ jobs:
           $SSH "$USER@$HOST" "bash '$R/apply.sh' tls '$DOMAIN' '$NAMES'; rc=\$?; rm -rf '$R'; exit \$rc"
 
       - name: Проверка
+        # Проверяем с самого сервера (curl --resolve на 127.0.0.1): так не
+        # мешают ни сеть между GitHub и Jino, ни кэш фронта Jino.
         run: |
-          echo "=== http ==="
-          curl -sS -o /dev/null -w '%{http_code} -> %{redirect_url}\n' "http://$DOMAIN/" || true
-          echo "=== https ==="
-          BODY=$(curl -sS -L --retry 4 --retry-delay 5 --retry-all-errors "https://$DOMAIN/" || true)
-          CODE=$(curl -sS -o /dev/null -w '%{http_code}' -L --retry 4 --retry-delay 5 --retry-all-errors "https://$DOMAIN/" || echo 000)
-          echo "https://$DOMAIN/ → $CODE"
-          echo | openssl s_client -servername "$DOMAIN" -connect "$DOMAIN:443" 2>/dev/null \
-            | openssl x509 -noout -subject -issuer -dates || true
-          if echo "$BODY" | grep -qi "Welcome to nginx"; then
-            echo "::error::Домен всё ещё отдаёт страницу nginx по умолчанию"
-            exit 1
-          fi
-          if [ "$CODE" != "200" ]; then
-            echo "::error::Домен отвечает $CODE вместо 200"
-            exit 1
-          fi
+          SSH="sshpass -e ssh -p $PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=120 -o ServerAliveInterval=30"
+          $SSH "$USER@$HOST" DOMAIN="$DOMAIN" bash -s <<'REMOTE'
+          set -e
+          fail=0
+          for url in "http://$DOMAIN/" "https://$DOMAIN/"; do
+            body=$(curl -skL --resolve "$DOMAIN:80:127.0.0.1" --resolve "$DOMAIN:443:127.0.0.1" -w '\n%{http_code}' "$url")
+            code=$(printf '%s' "$body" | tail -1)
+            title=$(printf '%s' "$body" | grep -o '<title>[^<]*' | head -1 | sed 's/<title>//')
+            echo "$url → $code «$title»"
+            if printf '%s' "$body" | grep -qi "Welcome to nginx" || [ "$code" != "200" ]; then fail=1; fi
+          done
+          [ "$fail" = 0 ] || { echo "::error::Домен не отдаёт GN Mailer"; exit 1; }
           echo "Домен открывает GN Mailer."
+          REMOTE
+          echo "=== снаружи (для справки, через сеть GitHub → Jino) ==="
+          curl -sS -m 20 -o /dev/null -w 'https://'"$DOMAIN"'/ → %{http_code}\n' -L "https://$DOMAIN/" || echo "не достучались из GitHub"

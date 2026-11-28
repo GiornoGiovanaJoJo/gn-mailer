@@ -53,10 +53,16 @@ if [ "$(free_mb)" -lt 2048 ]; then
 fi
 
 if ! command -v nginx >/dev/null 2>&1; then
-  $SUDO apt-get update -qq && $SUDO apt-get install -y -qq nginx
+  # update может вернуть ошибку из-за чужого репозитория (например, у
+  # nginx.org просрочен ключ) — основные списки при этом обновляются.
+  $SUDO apt-get update -qq || true
+  $SUDO apt-get install -y -qq nginx
 fi
 if ! command -v certbot >/dev/null 2>&1; then
-  $SUDO apt-get update -qq && $SUDO apt-get install -y -qq certbot
+  # update может вернуть ошибку из-за чужого репозитория (например, у
+  # nginx.org просрочен ключ) — основные списки при этом обновляются.
+  $SUDO apt-get update -qq || true
+  $SUDO apt-get install -y -qq certbot
 fi
 
 echo "=== Где ещё упоминается $DOMAIN в nginx (для справки) ==="

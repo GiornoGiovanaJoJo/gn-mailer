@@ -127,6 +127,12 @@ _SMTP_COLUMN_ALTERS = (
     # (см. SmtpProfile.env_password_hash).
     'ALTER TABLE mail_usersettingssmtp ADD COLUMN IF NOT EXISTS env_password_hash varchar(64)',
     'ALTER TABLE mail_usersettingssmtp ADD COLUMN IF NOT EXISTS daily_limit integer NOT NULL DEFAULT 0',
+    # Лимит отправки стал необязательным: колонка появляется выключенной у
+    # всех ящиков, и стоявшие раньше числа (в том числе 100 в сутки, на которых
+    # вставали рассылки) перестают действовать, пока отправитель не включит
+    # лимит сам. Числа не стираем — они подставятся в форму при включении.
+    'ALTER TABLE mail_usersettingssmtp ADD COLUMN IF NOT EXISTS send_limit_enabled boolean NOT NULL DEFAULT false',
+    'ALTER TABLE mail_usersettingssmtp ADD COLUMN IF NOT EXISTS hourly_limit integer NOT NULL DEFAULT 0',
     'ALTER TABLE mail_usersettingssmtp ADD COLUMN IF NOT EXISTS project_id bigint '
     'REFERENCES mail_mailproject(id) ON DELETE SET NULL',
 )
@@ -163,7 +169,7 @@ def ensure_app_tables() -> None:
         with engine.begin() as conn:
             for ddl in _SMTP_COLUMN_ALTERS:
                 conn.execute(text(ddl))
-        logger.info("Колонки daily_limit/project_id на mail_usersettingssmtp готовы")
+        logger.info("Колонки лимита отправки и project_id на mail_usersettingssmtp готовы")
 
         with engine.begin() as conn:
             for ddl in _LOG_COLUMN_ALTERS:
@@ -186,6 +192,26 @@ def ensure_app_tables() -> None:
         logger.info("Колонка source_message_id на cbmail_correspondence готова")
 
 
+def resume_limit_deferred_campaigns() -> None:
+    """Вернуть в работу рассылки, отложенные из-за лимита ящика (при старте).
+
+    Сбой здесь не должен мешать запуску: рассылки тогда просто дождутся
+    назначенного им времени, как и раньше.
+    """
+    from datetime import datetime, timezone
+
+    from cbmail.db.session import sync_session_scope
+    from cbmail.services.campaign_sender import resume_limit_deferred
+
+    try:
+        with sync_session_scope() as session:
+            resumed = resume_limit_deferred(session, datetime.now(timezone.utc))
+        if resumed:
+            logger.info("Возобновлены рассылки, отложенные из-за лимита: %s", resumed)
+    except Exception:
+        logger.exception("Не удалось возобновить рассылки, отложенные из-за лимита")
+
+
 # Прежнее имя — чтобы не ломать внешние вызовы, если где-то остались.
 def ensure_session_table() -> None:
     ensure_app_tables()
@@ -200,4 +226,5 @@ if __name__ == "__main__":
     # Почтовые ящики из окружения. Строго после администратора: профиль
     # принадлежит пользователю, и заводить его не на кого, пока того нет.
     ensure_smtp_profiles()
+    resume_limit_deferred_campaigns()
     print("cbmail tables: ok")

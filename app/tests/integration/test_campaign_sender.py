@@ -539,7 +539,7 @@ class TestIntervalPacing:
 
 
 class TestDailyLimit:
-    """Суточный лимит писем на ящик (напр. 1000/день)."""
+    """Суточный лимит писем на ящик — только явно включённый отправителем."""
 
     def test_no_limit_sends_all(self, db: Session, make_campaign, smtp: FakeSmtp, smtp_profile) -> None:
         smtp_profile.daily_limit = 0
@@ -554,6 +554,7 @@ class TestDailyLimit:
     def test_limit_caps_run_and_defers_remainder(
         self, db: Session, make_campaign, smtp: FakeSmtp, smtp_profile
     ) -> None:
+        smtp_profile.send_limit_enabled = True
         smtp_profile.daily_limit = 2
         db.commit()
         campaign = make_campaign(recipient_emails="a@x.ru, b@x.ru, c@x.ru")
@@ -582,6 +583,7 @@ class TestDailyLimit:
     def test_limit_exhausted_defers_without_sending(
         self, db: Session, make_campaign, smtp: FakeSmtp, smtp_profile
     ) -> None:
+        smtp_profile.send_limit_enabled = True
         smtp_profile.daily_limit = 2
         db.commit()
         campaign = make_campaign(recipient_emails="a@x.ru, b@x.ru, c@x.ru")
@@ -600,6 +602,7 @@ class TestDailyLimit:
     def test_yesterday_sends_do_not_count(
         self, db: Session, make_campaign, smtp: FakeSmtp, smtp_profile
     ) -> None:
+        smtp_profile.send_limit_enabled = True
         smtp_profile.daily_limit = 2
         db.commit()
         campaign = make_campaign(recipient_emails="a@x.ru, b@x.ru")
@@ -845,3 +848,107 @@ class TestZombieRecovery:
     def test_recently_active_campaign_is_not_reset(self, db: Session, make_campaign) -> None:
         make_campaign(status="sending", message_interval=0, updated_at=NOW - timedelta(minutes=1))
         assert recover_stuck_campaigns(db, NOW) == []
+
+
+class TestOptionalSendLimit:
+    """Лимит отправки необязателен: по умолчанию его нет, включает отправитель.
+
+    На ящиках стоял лимит в 100 писем в сутки, и рассылки на тысячи адресов
+    вставали на частичном прогрессе.
+    """
+
+    def test_числа_без_включённого_лимита_не_ограничивают(
+        self, db: Session, make_campaign, smtp: FakeSmtp, smtp_profile
+    ) -> None:
+        smtp_profile.daily_limit = 2  # как 100 на проде — но лимит не включён
+        smtp_profile.hourly_limit = 1
+        db.commit()
+        campaign = make_campaign(recipient_emails="a@x.ru, b@x.ru, c@x.ru")
+
+        result = _send(db, campaign.id)
+
+        assert smtp.sent == ["a@x.ru", "b@x.ru", "c@x.ru"]
+        assert not result.deferred
+
+    def test_новый_ящик_без_лимита(self, db: Session, smtp_profile) -> None:
+        db.refresh(smtp_profile)
+        assert smtp_profile.send_limit_enabled is False
+        assert smtp_profile.hourly_limit == 0
+
+    def test_часовой_лимит_ждёт_час_а_не_до_завтра(
+        self, db: Session, make_campaign, smtp: FakeSmtp, smtp_profile
+    ) -> None:
+        smtp_profile.send_limit_enabled = True
+        smtp_profile.hourly_limit = 2
+        db.commit()
+        campaign = make_campaign(recipient_emails="a@x.ru, b@x.ru, c@x.ru")
+
+        result = _send(db, campaign.id)
+
+        assert smtp.sent == ["a@x.ru", "b@x.ru"]
+        assert result.deferred
+        db.expire_all()
+        when = db.get(Campaign, campaign.id).scheduled_time.replace(tzinfo=None)  # type: ignore[union-attr]
+        naive = NOW.replace(tzinfo=None)
+        assert naive < when <= naive + timedelta(hours=1, minutes=2)
+
+    def test_выше_лимита_нет_потолков(
+        self, db: Session, make_campaign, smtp: FakeSmtp, smtp_profile
+    ) -> None:
+        smtp_profile.send_limit_enabled = True
+        smtp_profile.daily_limit = 1_000_000
+        db.commit()
+        campaign = make_campaign(recipient_emails=", ".join(f"u{i}@x.ru" for i in range(150)))
+
+        result = _send(db, campaign.id)
+
+        assert len(smtp.sent) == 150
+        assert not result.deferred
+
+
+class TestResumeLimitDeferred:
+    """При старте отложенные из-за лимита рассылки встают на отправку сейчас."""
+
+    def _deferred(self, db: Session, make_campaign, reason: str) -> Campaign:
+        campaign = make_campaign(
+            status="scheduled", scheduled_time=NOW + timedelta(hours=10),
+            recipient_emails="a@x.ru, b@x.ru, c@x.ru",
+        )
+        db.add(CampaignLog(campaign_id=campaign.id, email="system", status="deferred",
+                           error_message=reason, created_at=NOW))
+        db.commit()
+        return campaign
+
+    def test_возвращает_только_отложенные_из_за_лимита(self, db: Session, make_campaign) -> None:
+        old = self._deferred(db, make_campaign, "Достигнут суточный лимит ящика — остаток перенесён. Перенесено на …")
+        all_boxes = self._deferred(
+            db, make_campaign, "Суточный лимит исчерпан у всех ящиков рассылки (2). Перенесено на …"
+        )
+        network = self._deferred(db, make_campaign, "SMTP-соединение прерывалось — остаток будет дослан")
+        planned = make_campaign(status="scheduled", scheduled_time=NOW + timedelta(days=3))
+        stopped = make_campaign(status="cancelled")
+
+        resumed = campaign_sender.resume_limit_deferred(db, NOW)
+
+        assert sorted(resumed) == sorted([old.id, all_boxes.id])
+        db.expire_all()
+        naive = NOW.replace(tzinfo=None)
+        assert db.get(Campaign, old.id).scheduled_time.replace(tzinfo=None) == naive  # type: ignore[union-attr]
+        assert db.get(Campaign, network.id).scheduled_time.replace(tzinfo=None) > naive  # type: ignore[union-attr]
+        assert db.get(Campaign, planned.id).scheduled_time.replace(tzinfo=None) > naive  # type: ignore[union-attr]
+        assert db.get(Campaign, stopped.id).status == "cancelled"  # type: ignore[union-attr]
+        # Второй старт ничего не трогает повторно.
+        assert campaign_sender.resume_limit_deferred(db, NOW) == []
+
+    def test_после_возобновления_дублей_нет(
+        self, db: Session, make_campaign, smtp: FakeSmtp
+    ) -> None:
+        campaign = self._deferred(db, make_campaign, "Суточный лимит ящика исчерпан. Перенесено на …")
+        db.add(CampaignLog(campaign_id=campaign.id, email="a@x.ru", status="sent", created_at=NOW))
+        db.commit()
+
+        assert campaign_sender.resume_limit_deferred(db, NOW) == [campaign.id]
+        assert find_due_campaigns(db, NOW) == [campaign.id]
+        _send(db, campaign.id)
+
+        assert smtp.sent == ["b@x.ru", "c@x.ru"], "уже получившему письмо — второй раз не шлём"

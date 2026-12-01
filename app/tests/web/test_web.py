@@ -147,6 +147,27 @@ def test_smtp_profile_crud(client):
     listing = client.get("/smtp/")
     assert "Яндекс" in listing.text
     assert "smtp.yandex.ru" in listing.text
+    assert "без лимита" in listing.text
+    assert "несёт отправитель, а не разработчик сервиса" in listing.text
+
+
+def test_smtp_limit_requires_acknowledgement(client):
+    _login(client)
+    base = {
+        "title": "Лимитный", "email_host": "smtp.yandex.ru", "email_port": "465",
+        "email_host_user": "l@pm.ru", "email_host_password": "s", "default_from_email": "l@pm.ru",
+        "send_limit_enabled": "1", "daily_limit": "300",
+    }
+    token = _csrf(client, "/smtp/")
+    client.post("/smtp/", data={"csrfmiddlewaretoken": token, **base}, follow_redirects=False)
+    assert "Лимитный" not in client.get("/smtp/").text, "без галочки лимит не включается"
+
+    token = _csrf(client, "/smtp/")
+    client.post("/smtp/", data={"csrfmiddlewaretoken": token, **base, "limit_acknowledged": "1"},
+                follow_redirects=False)
+    listing = client.get("/smtp/").text
+    assert "Лимитный" in listing
+    assert "300/сутки" in listing
 
 
 def test_stoplist_bulk_add_dedup(client):

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from cbmail.core.security import CSRF_HEADER_NAME, validate_csrf_token
 from cbmail.db.models import MailProject, Profile, SmtpCheckLog, SmtpProfile
+from cbmail.domain.send_limit import limit_error
 from cbmail.smtp.sender import SmtpCredentials, verify_credentials_async
 from cbmail.web.deps import get_db, redirect, require_user, verify_csrf
 from cbmail.web.templating import render
@@ -116,10 +117,19 @@ async def create_profile(
     email_use_ssl: str = Form(""),
     message_header: str = Form(""),
     message_footer: str = Form(""),
+    send_limit_enabled: str = Form(""),
     daily_limit: str = Form("0"),
+    hourly_limit: str = Form("0"),
+    limit_acknowledged: str = Form(""),
     project_id: str = Form(""),
     new_project: str = Form(""),
 ):
+    problem = limit_error(
+        enabled=_bool(send_limit_enabled), daily=_int(daily_limit), hourly=_int(hourly_limit),
+        acknowledged=_bool(limit_acknowledged), was_enabled=False,
+    )
+    if problem:
+        return redirect("/smtp/", err=problem)
     project = await _resolve_project(db, user, project_id, new_project)
     profile = SmtpProfile(
         title=title.strip() or "Профиль",
@@ -132,7 +142,9 @@ async def create_profile(
         email_use_ssl=_bool(email_use_ssl),
         message_header=message_header,
         message_footer=message_footer,
+        send_limit_enabled=_bool(send_limit_enabled),
         daily_limit=_int(daily_limit),
+        hourly_limit=_int(hourly_limit),
         project_id=project,
         user_id=user.id,
     )
@@ -157,13 +169,22 @@ async def update_profile(
     email_use_ssl: str = Form(""),
     message_header: str = Form(""),
     message_footer: str = Form(""),
+    send_limit_enabled: str = Form(""),
     daily_limit: str = Form("0"),
+    hourly_limit: str = Form("0"),
+    limit_acknowledged: str = Form(""),
     project_id: str = Form(""),
     new_project: str = Form(""),
 ):
     profile = await _owned(db, profile_id, user)
     if profile is None:
         return redirect("/smtp/", err="Профиль не найден.")
+    problem = limit_error(
+        enabled=_bool(send_limit_enabled), daily=_int(daily_limit), hourly=_int(hourly_limit),
+        acknowledged=_bool(limit_acknowledged), was_enabled=bool(profile.send_limit_enabled),
+    )
+    if problem:
+        return redirect(f"/smtp/{profile_id}/edit", err=problem)
     profile.title = title.strip() or "Профиль"
     profile.email_host = email_host.strip()
     profile.email_port = email_port.strip() or "587"
@@ -177,7 +198,9 @@ async def update_profile(
     profile.email_use_ssl = _bool(email_use_ssl)
     profile.message_header = message_header
     profile.message_footer = message_footer
+    profile.send_limit_enabled = _bool(send_limit_enabled)
     profile.daily_limit = _int(daily_limit)
+    profile.hourly_limit = _int(hourly_limit)
     profile.project_id = await _resolve_project(db, user, project_id, new_project)
     await db.commit()
     return redirect("/smtp/", ok="Профиль обновлён.")

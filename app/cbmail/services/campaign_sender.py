@@ -68,6 +68,7 @@ from cbmail.domain.campaign import (
 )
 from cbmail.domain.correspondence import reply_link
 from cbmail.domain.emails import email_domain, normalize_email, parse_emails
+from cbmail.domain.send_limit import effective_limits, is_limit_deferral
 from cbmail.services import correspondence as corr_svc
 from cbmail.smtp.sender import (
     Attachment,
@@ -132,7 +133,7 @@ class SendResult:
     stopped_by_user: bool = False
     already_complete: bool = False
     deferred: bool = False
-    """Часть аудитории перенесена на следующие сутки из-за суточного лимита ящика."""
+    """Часть аудитории перенесена: исчерпан лимит, который отправитель задал ящику."""
     interrupted: bool = False
     """Соединение рвалось чаще бюджета переподключений — остаток не обработан, нужен повтор."""
     shutting_down: bool = False
@@ -218,19 +219,20 @@ def send_campaign(
             _release(session, campaign, CampaignStatus.SCHEDULED, now=now)
             return result
 
-        # Суточный лимит на ящик (напр. 1000/день). Считаем, сколько уже ушло с
-        # каждого профиля сегодня, и обрезаем план до суммы остатков. Если
-        # квота исчерпана у всех — переносим кампанию на начало следующих
-        # суток, не отправляя ничего.
+        # Лимит ящика — только если отправитель включил его сам (по умолчанию
+        # его нет, см. domain/send_limit.py). Считаем остаток каждого ящика и
+        # обрезаем план до суммы остатков. Если исчерпан у всех — переносим
+        # кампанию на момент, когда у ящика освободится место.
         capped_by_limit = False
         live = [s for s in senders if s.remaining_today is None or s.remaining_today > 0]
         if not live:
-            _defer_to_next_day(
+            _defer_until_limit_frees(
                 session,
                 campaign,
-                "Суточный лимит ящика исчерпан"
+                senders,
+                "Исчерпан лимит отправки, заданный в настройках ящика"
                 if len(senders) == 1
-                else f"Суточный лимит исчерпан у всех ящиков рассылки ({len(senders)})",
+                else f"Исчерпан лимит отправки, заданный в настройках, у всех ящиков рассылки ({len(senders)})",
                 now=now,
             )
             result.deferred = True
@@ -321,12 +323,13 @@ def send_campaign(
                     now=now,
                 )
         elif capped_by_limit:
-            # Ушла только часть из-за суточного лимита — не помечаем «Отправлена»,
-            # а переносим остаток на следующие сутки: уже отправленные адреса
-            # отфильтруются при следующем запуске автоматически.
-            _defer_to_next_day(
-                session, campaign,
-                "Достигнут суточный лимит ящика — остаток перенесён", now=now
+            # Ушла только часть из-за лимита ящика — не помечаем «Отправлена»,
+            # а переносим остаток: уже отправленные адреса отфильтруются при
+            # следующем запуске автоматически.
+            _defer_until_limit_frees(
+                session, campaign, senders,
+                "Исчерпан лимит отправки, заданный в настройках ящика — остаток перенесён",
+                now=now,
             )
             result.deferred = True
         else:
@@ -686,7 +689,7 @@ def _resolve_smtp(
     return credentials, from_email, profile
 
 
-# --- Суточный лимит на ящик --------------------------------------------------
+# --- Лимит отправки ящика (необязательный) ------------------------------------
 
 
 def _day_bounds(moment: datetime) -> tuple[datetime, datetime]:
@@ -696,6 +699,11 @@ def _day_bounds(moment: datetime) -> tuple[datetime, datetime]:
 
 
 def _sent_today(session: Session, profile_id: int, *, now: Callable[[], datetime]) -> int:
+    start, end = _day_bounds(now())
+    return _sent_between(session, profile_id, start, end)
+
+
+def _sent_between(session: Session, profile_id: int, start: datetime, end: datetime) -> int:
     """Сколько писем ушло с этого ящика за текущие сутки (по логам).
 
     Ящик берём из самой записи лога. Через кампанию его определять больше
@@ -706,7 +714,6 @@ def _sent_today(session: Session, profile_id: int, *, now: Callable[[], datetime
     определяется через кампанию. Иначе в день перехода суточные счётчики
     обнулились бы и лимит провайдера был бы превышен.
     """
-    start, end = _day_bounds(now())
     return int(
         session.execute(
             select(func.count())
@@ -731,11 +738,44 @@ def _sent_today(session: Session, profile_id: int, *, now: Callable[[], datetime
 def _remaining_today(
     session: Session, profile: SmtpProfile, *, now: Callable[[], datetime]
 ) -> int | None:
-    """Остаток суточного лимита ящика. ``None`` — лимит не задан (безлимит)."""
-    limit = getattr(profile, "daily_limit", 0) or 0
-    if limit <= 0:
-        return None
-    return max(0, limit - _sent_today(session, profile.id, now=now))
+    """Сколько ещё писем можно отправить с ящика. ``None`` — лимита нет.
+
+    Лимит есть, только если отправитель включил его сам; тогда остаток — меньший
+    из суточного (календарные сутки UTC) и часового (последние 60 минут).
+    """
+    daily, hourly = effective_limits(profile)
+    left: list[int] = []
+    if daily is not None:
+        left.append(max(0, daily - _sent_today(session, profile.id, now=now)))
+    if hourly is not None:
+        moment = now()
+        in_hour = _sent_between(
+            session, profile.id, moment - timedelta(hours=1), moment + timedelta(seconds=1)
+        )
+        left.append(max(0, hourly - in_hour))
+    return min(left) if left else None
+
+
+def _limit_frees_at(session: Session, profile: SmtpProfile, *, now: Callable[[], datetime]) -> datetime:
+    """Когда у исчерпавшего лимит ящика освободится место."""
+    moment = now()
+    daily, hourly = effective_limits(profile)
+    if daily is not None and _sent_today(session, profile.id, now=now) >= daily:
+        return _next_day_start(moment)
+    if hourly is not None:
+        oldest = session.execute(
+            select(func.min(CampaignLog.created_at)).where(
+                CampaignLog.status == LOG_SENT,
+                CampaignLog.smtp_id == profile.id,
+                CampaignLog.created_at >= moment - timedelta(hours=1),
+                CampaignLog.created_at <= moment,
+            )
+        ).scalar_one_or_none()
+        oldest = _as_utc(oldest)
+        if oldest is not None:
+            return oldest + timedelta(hours=1, minutes=1)
+        return moment + timedelta(hours=1)
+    return moment + timedelta(minutes=RETRY_DELAY_MINUTES)
 
 
 def _next_day_start(moment: datetime) -> datetime:
@@ -744,22 +784,36 @@ def _next_day_start(moment: datetime) -> datetime:
     return start + timedelta(days=1, minutes=5)
 
 
-def _defer_to_next_day(
-    session: Session, campaign: Campaign, reason: str, *, now: Callable[[], datetime]
+def _defer_until_limit_frees(
+    session: Session,
+    campaign: Campaign,
+    senders: list[_Sender],
+    reason: str,
+    *,
+    now: Callable[[], datetime],
 ) -> None:
-    """Перенести кампанию на начало следующих суток (для суточного лимита).
+    """Перенести кампанию на момент, когда у ящика освободится место в лимите."""
+    limited = [s for s in senders if s.remaining_today is not None]
+    moments = [_limit_frees_at(session, s.profile, now=now) for s in limited]
+    next_run = max(now() + timedelta(minutes=1), min(moments)) if moments else _next_day_start(now())
+    _defer_to(session, campaign, reason, next_run, now=now)
 
-    Ставим статус «Запланирована» и время на 00:05 следующего дня — тогда
-    планировщик подхватит кампанию, когда лимит ящика обнулится, и дошлёт
-    остаток (уже отправленные адреса отфильтруются автоматически).
+
+def _defer_to(
+    session: Session, campaign: Campaign, reason: str, next_run: datetime, *, now: Callable[[], datetime]
+) -> None:
+    """Статус «Запланирована» на ``next_run``: планировщик подхватит кампанию
+    сам и дошлёт остаток (уже отправленные адреса отфильтруются автоматически).
     """
-    next_run = _next_day_start(now())
     session.add(
         CampaignLog(
             campaign_id=campaign.id,
             email=LOG_SYSTEM,
             status="deferred",
-            error_message=(f"{reason}. Перенесено на {next_run:%d.%m.%Y %H:%M} UTC.")[:2000],
+            error_message=(
+                f"{reason}. Перенесено на {next_run:%d.%m.%Y %H:%M} UTC. "
+                "Лимит можно поднять или выключить в настройках ящика."
+            )[:2000],
         )
     )
     _write_status(
@@ -1539,6 +1593,55 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+
+
+def resume_limit_deferred(session: Session, now: datetime) -> list[int]:
+    """Поставить на отправку сейчас рассылки, отложенные из-за лимита ящика.
+
+    Запускается при старте сервиса. На ящиках стоял лимит в 100 писем в сутки,
+    и рассылки на тысячи адресов переносились «до завтра» снова и снова. Теперь
+    лимит выключен, пока отправитель не включит его сам, — и ждать 00:05 этим
+    рассылкам незачем. Если лимит ящику действительно задан, рассылка просто
+    перенесётся ещё раз.
+
+    Трогаем только «Запланирована» с назначенным в будущем временем, у которых
+    последняя системная запись журнала — перенос из-за лимита. Остановленные
+    человеком, черновики и назначенные на время им самим остаются как были.
+    Дублей нет: уже отправленные адреса отсеиваются при следующем заходе.
+    """
+    candidates = session.execute(
+        select(Campaign.id).where(
+            Campaign.status == CampaignStatus.SCHEDULED.value,
+            Campaign.scheduled_time.is_not(None),
+            Campaign.scheduled_time > now,
+        )
+    ).scalars().all()
+    resumed: list[int] = []
+    for campaign_id in candidates:
+        last = session.execute(
+            select(CampaignLog.status, CampaignLog.error_message)
+            .where(CampaignLog.campaign_id == campaign_id, CampaignLog.email == LOG_SYSTEM)
+            .order_by(CampaignLog.id.desc())
+            .limit(1)
+        ).first()
+        if last is None or last[0] != "deferred" or not is_limit_deferral(last[1]):
+            continue
+        session.execute(
+            update(Campaign)
+            .where(Campaign.id == campaign_id, Campaign.status == CampaignStatus.SCHEDULED.value)
+            .values(scheduled_time=now, updated_at=now)
+        )
+        session.add(
+            CampaignLog(
+                campaign_id=campaign_id,
+                email=LOG_SYSTEM,
+                status=LOG_FAILED,
+                error_message="Лимит ящика больше не действует — рассылка продолжена, остаток уйдёт автоматически",
+            )
+        )
+        resumed.append(campaign_id)
+    session.commit()
+    return resumed
 
 
 def recover_stuck_campaigns(session: Session, now: datetime) -> list[int]:

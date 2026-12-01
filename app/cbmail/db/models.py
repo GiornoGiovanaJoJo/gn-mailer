@@ -48,6 +48,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    false,
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -234,7 +235,15 @@ class SmtpProfile(Base):
     project_id: Mapped[int | None] = mapped_column(
         BIG_INT, ForeignKey("mail_mailproject.id", ondelete="SET NULL")
     )
+    #: Лимит отправки включает сам отправитель; выключен — ящик не ограничен,
+    #: сколько бы ни стояло в числах ниже (см. domain/send_limit.py).
+    send_limit_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false()
+    )
+    #: Писем в сутки при включённом лимите; 0 — сутки не ограничены.
     daily_limit: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    #: Писем в час при включённом лимите; 0 — час не ограничен.
+    hourly_limit: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     last_check_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_check_success: Mapped[bool] = mapped_column(Boolean, default=False)
     last_error: Mapped[str | None] = mapped_column(Text)

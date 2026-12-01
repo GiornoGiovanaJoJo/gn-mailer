@@ -31,7 +31,7 @@
         {% if profiles %}
         <div class="table-responsive">
           <table class="table table-sm align-middle">
-            <thead class="table-light"><tr><th>Название</th><th>Проект</th><th>SMTP-сервер</th><th>Отправитель</th><th>Лимит/день</th><th>Проверка</th><th class="text-end">Действия</th></tr></thead>
+            <thead class="table-light"><tr><th>Название</th><th>Проект</th><th>SMTP-сервер</th><th>Отправитель</th><th>Лимит</th><th>Проверка</th><th class="text-end">Действия</th></tr></thead>
             <tbody>
             {% for p in profiles %}
               <tr {% if e and e.id == p.id %}class="table-primary"{% endif %}>
@@ -39,7 +39,7 @@
                 <td>{% if p.project %}<span class="badge bg-label-primary">{{ p.project.name }}</span>{% else %}—{% endif %}</td>
                 <td>{{ p.email_host or '—' }}{% if p.email_port %}:{{ p.email_port }}{% endif %}{% if p.email_use_ssl %} · SSL{% elif p.email_use_tls %} · TLS{% endif %}</td>
                 <td>{{ p.default_from_email or p.email_host_user or '—' }}</td>
-                <td>{% if p.daily_limit %}{{ p.daily_limit }}{% else %}<span class="text-body-secondary small">без лимита</span>{% endif %}</td>
+                <td>{% if p.send_limit_enabled and (p.daily_limit or p.hourly_limit) %}{% if p.daily_limit %}{{ p.daily_limit }}/сутки{% endif %}{% if p.daily_limit and p.hourly_limit %} · {% endif %}{% if p.hourly_limit %}{{ p.hourly_limit }}/час{% endif %}{% else %}<span class="text-body-secondary small">без лимита</span>{% endif %}</td>
                 <td>{% if p.last_check_time %}<span class="badge bg-label-{{ 'success' if p.last_check_success else 'danger' }}">{{ 'OK' if p.last_check_success else 'ошибка' }}</span>{% else %}<span class="text-body-secondary small">—</span>{% endif %}</td>
                 <td class="text-end" style="white-space:nowrap">
                   <a href="/smtp/{{ p.id }}/edit" class="btn btn-sm btn-outline-secondary" title="Редактировать" aria-label="Редактировать профиль"><i class="icon-base bx bx-edit"></i></a>
@@ -132,7 +132,7 @@
           <div class="col-md-6"><div class="form-check mb-3"><input class="form-check-input" type="checkbox" id="ssl" name="email_use_ssl" value="1" {% if e and e.email_use_ssl %}checked{% endif %}><label class="form-check-label" for="ssl">Использовать SSL</label><div class="info-text">Обычно для порта 465.</div></div></div>
         </div>
 
-        <h6 class="text-body-secondary text-uppercase small mb-3 mt-4">Проект и суточный лимит</h6>
+        <h6 class="text-body-secondary text-uppercase small mb-3 mt-4">Проект</h6>
         <div class="row">
           <div class="col-md-6">
             <div class="mb-3">
@@ -147,14 +147,51 @@
               <div class="info-text">Группирует почты по проектам. При создании рассылки можно отфильтровать ящики нужного проекта.</div>
             </div>
           </div>
-          <div class="col-md-6">
-            <div class="mb-3">
-              <label class="form-label" for="smtp_daily_limit"><i class="icon-base bx bx-calendar me-1"></i>Суточный лимит писем</label>
-              <input type="number" min="0" step="1" id="smtp_daily_limit" name="daily_limit" class="form-control" value="{{ e.daily_limit if e else 0 }}" placeholder="0">
-              <div class="info-text">Максимум писем с этого ящика за сутки. <b>0 = без лимита.</b> Например, 1000 — тогда рассылка на большее число адресов уйдёт частями по дням.</div>
+        </div>
+
+        {# Лимит необязателен и выключен по умолчанию: объёмы решает отправитель.
+           Предупреждение видно всегда, галочка нужна только при включении. #}
+        {% set limit_on = e and e.send_limit_enabled %}
+        <h6 class="text-body-secondary text-uppercase small mb-3 mt-4">Лимит отправки</h6>
+        <div class="border rounded p-3 mb-3">
+          <div class="form-check form-switch mb-2">
+            <input class="form-check-input" type="checkbox" role="switch" id="smtp_limit_enabled" name="send_limit_enabled" value="1" {% if limit_on %}checked{% endif %} onchange="toggleSendLimit()" aria-label="Ограничить отправку с ящика {{ e.title if e and e.title else '' }}">
+            <label class="form-check-label fw-medium" for="smtp_limit_enabled">Ограничить отправку с ящика</label>
+            <div class="info-text">По умолчанию лимита нет: письма уходят без ограничений. Включённый лимит соблюдает каждая рассылка; на лимите она ждёт и продолжается сама, уже отправленные адреса пропускаются.</div>
+          </div>
+          <div class="alert alert-warning d-flex gap-2 mb-2" role="note">
+            <i class="icon-base bx bx-error flex-shrink-0 mt-1"></i>
+            <div>{{ send_limit_disclaimer }}</div>
+          </div>
+          {% if not limit_on %}
+          <div class="form-check mb-2" id="smtp_limit_ack_row" {% if not limit_on %}hidden{% endif %}>
+            <input class="form-check-input" type="checkbox" id="smtp_limit_ack" name="limit_acknowledged" value="1">
+            <label class="form-check-label" for="smtp_limit_ack">Понимаю: лимит задаю я, и ответственность за объём и правила отправки несу я как отправитель.</label>
+          </div>
+          {% endif %}
+          <div class="row" id="smtp_limit_fields" {% if not limit_on %}hidden{% endif %}>
+            <div class="col-md-6 mb-2">
+              <label class="form-label" for="smtp_daily_limit"><i class="icon-base bx bx-calendar me-1"></i>Писем в сутки</label>
+              <input type="number" min="0" step="1" id="smtp_daily_limit" name="daily_limit" class="form-control" value="{{ e.daily_limit if e and e.daily_limit else '' }}" placeholder="без ограничения">
             </div>
+            <div class="col-md-6 mb-2">
+              <label class="form-label" for="smtp_hourly_limit"><i class="icon-base bx bx-time me-1"></i>Писем в час</label>
+              <input type="number" min="0" step="1" id="smtp_hourly_limit" name="hourly_limit" class="form-control" value="{{ e.hourly_limit if e and e.hourly_limit else '' }}" placeholder="без ограничения">
+            </div>
+            <div class="info-text">Пустое поле — это окно не ограничено. Сутки считаются по UTC, час — последние 60 минут.</div>
           </div>
         </div>
+        <script>
+          function toggleSendLimit() {
+            var on = document.getElementById('smtp_limit_enabled').checked;
+            document.getElementById('smtp_limit_fields').hidden = !on;
+            var ack = document.getElementById('smtp_limit_ack_row');
+            if (ack) {
+              ack.hidden = !on;
+              document.getElementById('smtp_limit_ack').required = on;
+            }
+          }
+        </script>
 
         <h6 class="text-body-secondary text-uppercase small mb-3 mt-4">Шапка и подвал сообщений</h6>
         <div class="mb-3">

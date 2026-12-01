@@ -102,6 +102,7 @@ def _mailbox(db: Session, user: Profile, name: str, address: str, limit: int = 0
         email_use_tls=True,
         email_use_ssl=False,
         user_id=user.id,
+        send_limit_enabled=bool(limit),
         daily_limit=limit,
         last_check_success=False,
         check_count=0,

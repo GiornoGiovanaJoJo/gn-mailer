@@ -16,6 +16,7 @@ from starlette.templating import Jinja2Templates
 from cbmail.core.config import get_settings
 from cbmail.core.security import CSRF_FIELD_NAME, issue_csrf_token
 from cbmail.domain.campaign import CampaignStatus
+from cbmail.domain.send_limit import SEND_LIMIT_DISCLAIMER
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
@@ -63,6 +64,8 @@ def csrf_input(request: Request) -> str:
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 templates.env.globals["csrf_input"] = csrf_input
 templates.env.globals["csrf_token"] = csrf_token
+# Предупреждение у переключателя лимита отправки — один текст на все формы.
+templates.env.globals["send_limit_disclaimer"] = SEND_LIMIT_DISCLAIMER
 templates.env.filters["status_label"] = status_label
 templates.env.filters["status_badge"] = status_badge
 # Флаг канцелярии — для показа пункта меню «Корреспонденция». Статичен (конфиг

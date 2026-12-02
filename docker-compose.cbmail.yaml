@@ -121,6 +121,9 @@ services:
       FLEET_SERVICES: "cbmail-web cbmail-worker cbmail-scheduler"
       FLEET_HEALTH_URL: http://127.0.0.1:8002/health
       FLEET_DEPLOY_ITEMS: "app _config docker-compose.cbmail.yaml"
+      # «Диагностика»: отчёт приложения (очереди, воркеры, ошибки отправки, SMTP).
+      FLEET_DIAG_SERVICE: cbmail-web
+      FLEET_DIAG_COMMAND: "python -m cbmail.diagnostics"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${FLEET_DEPLOY_PATH:-/opt/emails-code}:${FLEET_DEPLOY_PATH:-/opt/emails-code}

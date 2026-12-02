@@ -92,14 +92,26 @@ jobs:
             code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8002/health || echo 000)
             if [ "$code" = "200" ]; then
               echo "health 200 (за $i)"
-              # Без планировщика запланированные кампании просто не уходят, а
-              # health при этом зелёный — ровно та поломка, которую не замечали.
-              if [ "$(docker inspect -f '{{.State.Running}}' cbmail-scheduler 2>/dev/null)" != "true" ]; then
-                echo "Планировщик не запущен — расписание работать не будет."
-                docker logs cbmail-scheduler --tail 40 || true
-                exit 1
-              fi
-              echo "Планировщик работает"
+              # Без воркера и планировщика письма не уходят, а health при этом
+              # зелёный — ровно та поломка, которую не замечали. «Запущен» сразу
+              # после старта мало: 1 декабря оба падали через несколько секунд
+              # (несовместимый kombu) и перезапускались по кругу, а проверка
+              # успевала увидеть их живыми. Ждём и смотрим на перезапуски.
+              sleep 15
+              before=$(docker inspect -f '{{.State.StartedAt}}' cbmail-worker cbmail-scheduler 2>/dev/null || true)
+              sleep 20
+              after=$(docker inspect -f '{{.State.StartedAt}}' cbmail-worker cbmail-scheduler 2>/dev/null || true)
+              failed=0
+              for c in cbmail-worker cbmail-scheduler; do
+                state=$(docker inspect -f '{{.State.Running}} {{.State.Restarting}}' "$c" 2>/dev/null || echo "нет")
+                if [ "$state" != "true false" ] || [ "$before" != "$after" ]; then
+                  echo "$c не работает или перезапускается (running restarting: $state). Лог:"
+                  docker logs "$c" --tail 60 2>&1 || true
+                  failed=1
+                fi
+              done
+              [ "$failed" = 0 ] || exit 1
+              echo "Воркер и планировщик работают"
               exit 0
             fi
             sleep 2

@@ -11,6 +11,7 @@ import io
 import json
 import tarfile
 import time
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -323,3 +324,108 @@ def test_update_through_mirror_uses_deploy_key(tmp_path: Path) -> None:
     clone = runner.calls[0]
     assert clone[:2] == ("git", "-c") and "clone" in clone and "--mirror" in clone
     assert str(tmp_path / ".fleet" / "deploy_key") in clone[2]
+
+
+# --- Диагностика ------------------------------------------------------------------
+
+_CRASH_LOG = """Зависимости готовы
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.12/site-packages/kombu/transport/redis.py", line 119, in <module>
+    from packaging.version import Version
+ModuleNotFoundError: No module named 'packaging'"""
+
+_APP_REPORT = """ИТОГ
+  1. Воркер рассылок (cbmail-worker) не отвечает — письма не отправляются.
+
+=== База данных ===
+PostgreSQL: подключение есть"""
+
+
+class ScriptedRunner:
+    """Отвечает на команды по подстроке: первая совпавшая пара выигрывает."""
+
+    def __init__(self, script: list[tuple[str, tuple[int, str]]]) -> None:
+        self.script = script
+        self.calls: list[tuple[str, ...]] = []
+
+    def __call__(self, args, cwd):
+        self.calls.append(tuple(args))
+        joined = " ".join(args)
+        for needle, answer in self.script:
+            if needle in joined:
+                return answer
+        return 0, ""
+
+
+def _diag_config(tmp_path: Path) -> fa.AgentConfig:
+    return _config(
+        tmp_path,
+        FLEET_SERVICES="web worker",
+        FLEET_DIAG_SERVICE="web",
+        FLEET_DIAG_COMMAND="python -m cbmail.diagnostics",
+    )
+
+
+def test_diagnostics_reports_crash_loop_with_reason(tmp_path: Path) -> None:
+    started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    runner = ScriptedRunner(
+        [
+            ("service=web", (0, "aaa\n")),
+            ("service=worker", (0, "bbb\n")),
+            ("}} aaa", (0, "running|false|0|0|false|2026-12-01T13:18:51Z|\n")),
+            ("}} bbb", (0, f"restarting|true|1|1315|false|{started}|\n")),
+            ("logs --tail 300 aaa", (0, "INFO: GET /health 200\n")),
+            ("cbmail.diagnostics", (0, _APP_REPORT)),
+        ]
+    )
+    # Логи воркера отдаём отдельно: подстрока «bbb» выше перехватила бы их.
+    runner.script.insert(0, ("logs --tail 300 bbb", (0, _CRASH_LOG)))
+    executor = fa.Executor(_diag_config(tmp_path), fa.AgentState(path=tmp_path / "s.json"), runner, health=lambda: True)
+    log = executor.execute(fa.Job("j", "diagnostics", {}, "n" * 32, time.time() + 60))
+
+    summary = log.split("\n\n")[0]
+    assert summary.startswith("ИТОГ")
+    assert "worker падает и перезапускается по кругу (перезапусков: 1315, код выхода 1)" in summary
+    assert "ModuleNotFoundError: No module named 'packaging'" in summary
+    assert "Воркер рассылок (cbmail-worker) не отвечает" in summary
+    assert "from packaging.version import Version" in log  # хвост лога упавшего контейнера
+    assert ("docker", "compose", "-f", "docker-compose.yaml", "exec", "-T", "web",
+            "python", "-m", "cbmail.diagnostics") in runner.calls
+
+
+def test_diagnostics_survives_failing_commands(tmp_path: Path) -> None:
+    runner = FakeRunner(fail_on="docker")
+    state = fa.AgentState(path=tmp_path / "s.json")
+    executor = fa.Executor(_diag_config(tmp_path), state, runner, health=lambda: False)
+    log = executor.execute(fa.Job("j", "diagnostics", {}, "n" * 32, time.time() + 60))
+    assert log.startswith("ИТОГ")
+    assert "Веб-интерфейс не отвечает" in log
+    assert "Контейнера web нет" in log and "Контейнера worker нет" in log
+
+
+def test_fit_log_keeps_summary_and_tail() -> None:
+    text = "ИТОГ\n" + "x" * 50000 + "\nконец"
+    fitted = fa.fit_log(text, 9500)
+    assert len(fitted) <= 9500
+    assert fitted.startswith("ИТОГ") and fitted.endswith("конец") and "вырезано" in fitted
+    assert fa.fit_log("коротко", 100) == "коротко"
+
+
+def test_report_retries_short_log_on_old_gravity(tmp_path: Path, monkeypatch) -> None:
+    cfg = _config(tmp_path)
+    state = fa.AgentState(path=tmp_path / "s.json")
+    envelope = sign(job(node_id=cfg.node_id))
+    monkeypatch.setattr(fa, "verify_job", lambda *a, **k: fa.Job("j", "diagnostics", {}, "n" * 32, time.time() + 60))
+    monkeypatch.setattr(fa.Executor, "execute", lambda self, job: "ИТОГ\n" + "y" * 20000)
+    sent: list[int] = []
+
+    def post(config, path, body):
+        if path.endswith("/poll"):
+            return {"jobs": [envelope]}
+        sent.append(len(body["log"]))
+        if len(body["log"]) > 10000:
+            raise urllib.error.HTTPError(path, 400, "too long", {}, None)
+        return {"ok": True}
+
+    fa.poll_once(cfg, state, post=post)
+    assert sent[0] > 10000 and sent[1] <= fa.REPORT_LOG_FALLBACK

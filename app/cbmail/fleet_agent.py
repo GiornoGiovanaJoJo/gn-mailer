@@ -59,6 +59,22 @@ _REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 
 _TRUE = frozenset({"1", "true", "yes", "on", "да"})
 
+#: Сколько вывода команды держать (хвост). Хватает на трассировку и отчёт приложения.
+RUN_OUTPUT_LIMIT = 20000
+
+#: Предел журнала в отчёте Gravity. Старый сервер Gravity принимал до 10 000
+#: символов — на его отказ отвечаем повтором с ``REPORT_LOG_FALLBACK``.
+REPORT_LOG_LIMIT = 60000
+REPORT_LOG_FALLBACK = 9500
+
+#: Строки лога контейнера, похожие на ошибку.
+_ERROR_LINE_RE = re.compile(
+    r"Traceback|Error\b|Exception\b|CRITICAL|FATAL|\bERROR\b|refused|timed out|denied|No module named", re.IGNORECASE
+)
+
+#: Контейнер, запущенный меньше этого срока назад и уже перезапускавшийся, — в цикле падений.
+_FRESH_START_SECONDS = 15 * 60
+
 
 class JobRejected(Exception):
     """Задание не прошло проверку — выполнять его нельзя."""
@@ -86,6 +102,10 @@ class AgentConfig:
     deploy_items: tuple[str, ...]
     git_url: str = ""
     deploy_key: Path | None = None
+    #: Сервис, внутри которого запускать отчёт приложения (по умолчанию первый из FLEET_SERVICES).
+    diag_service: str = ""
+    #: Команда отчёта приложения; пусто — не запускать.
+    diag_command: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> AgentConfig:
@@ -124,6 +144,8 @@ class AgentConfig:
             deploy_items=tuple((env.get("FLEET_DEPLOY_ITEMS") or "app _config _static docker-compose.yaml").split()),
             git_url=env.get("FLEET_GIT_URL") or "",
             deploy_key=key_path if key_path.is_file() else None,
+            diag_service=(env.get("FLEET_DIAG_SERVICE") or "").strip(),
+            diag_command=tuple((env.get("FLEET_DIAG_COMMAND") or "").split()),
         )
 
     def problems(self) -> list[str]:
@@ -320,7 +342,7 @@ Runner = Callable[[Sequence[str], Path], tuple[int, str]]
 def run_command(args: Sequence[str], cwd: Path) -> tuple[int, str]:
     """Запустить команду списком аргументов — без оболочки и подстановок."""
     proc = subprocess.run(list(args), cwd=cwd, capture_output=True, text=True, timeout=1800, check=False)
-    return proc.returncode, (proc.stdout + proc.stderr)[-4000:]
+    return proc.returncode, (proc.stdout + proc.stderr)[-RUN_OUTPUT_LIMIT:]
 
 
 class Executor:
@@ -396,11 +418,140 @@ class Executor:
         self._say("health 200")
 
     def _do_diagnostics(self, params: dict) -> None:
+        """Отчёт для человека: сверху «ИТОГ» с найденными проблемами, ниже подробности.
+
+        Каждая проверка отдельно: упавшая команда попадает в отчёт и не обрывает
+        остальные. Логи контейнеров — именно то, что раньше приходилось
+        снимать по SSH, когда воркер падал, а web оставался зелёным.
+        """
+        problems: list[str] = []
+        details: list[str] = []
+        say = details.append
+
         usage = shutil.disk_usage(self.config.deploy_path)
-        self._say(f"узел: {socket.gethostname()}, версия: {installed_version(self.config.deploy_path)}")
-        self._say(f"диск: свободно {usage.free // 2**20} МБ из {usage.total // 2**20} МБ")
-        self._compose("ps")
-        self._say("health: " + ("200" if self.health() else "нет ответа"))
+        say(f"узел: {socket.gethostname()}, версия: {installed_version(self.config.deploy_path)}")
+        say(f"диск: свободно {usage.free // 2**20} МБ из {usage.total // 2**20} МБ")
+        if usage.free < 1024 * 2**20:
+            problems.append(f"На диске мало места: свободно {usage.free // 2**20} МБ")
+
+        healthy = self.health()
+        say("health: " + ("200" if healthy else "нет ответа"))
+        if not healthy:
+            problems.append(f"Веб-интерфейс не отвечает на {self.config.health_url}")
+
+        # Все контейнеры хоста, а не только наши: рядом живут база и Redis, и их
+        # падение выглядит снаружи так же — «письма не уходят».
+        code, out = self.run(
+            ("docker", "ps", "-a", "--format", "table {{.Names}}\t{{.Status}}\t{{.Image}}"),
+            self.config.deploy_path,
+        )
+        say("")
+        say("=== контейнеры ===")
+        say(out.strip() or f"(docker compose ps → {code})")
+
+        running: set[str] = set()
+        for service in self.config.services:
+            say("")
+            say(f"=== {service} ===")
+            try:
+                if self._diagnose_service(service, problems, say):
+                    running.add(service)
+            except Exception as exc:
+                problems.append(f"{service}: не удалось проверить ({exc})")
+                say(f"не удалось проверить: {exc}")
+
+        app_service = self.config.diag_service or (self.config.services[0] if self.config.services else "")
+        if app_service and self.config.diag_command:
+            say("")
+            say(f"=== отчёт приложения ({app_service}) ===")
+            if app_service not in running:
+                say("контейнер не запущен — отчёт приложения не собрать")
+            else:
+                code, out = self.run(
+                    (
+                        "docker", "compose", "-f", self.config.compose_file,
+                        "exec", "-T", app_service, *self.config.diag_command,
+                    ),
+                    self.config.deploy_path,
+                )
+                text = out.strip()
+                if code != 0 and not text.startswith("ИТОГ"):
+                    say(f"отчёт приложения недоступен (код {code}): {text[-1500:]}")
+                else:
+                    problems.extend(_app_problems(text))
+                    say(text)
+
+        summary = ["ИТОГ"]
+        if problems:
+            summary += [f"  {i}. {p}" for i, p in enumerate(problems, 1)]
+        else:
+            summary.append("  Проблем не найдено.")
+        self.log = [*summary, "", *details]
+        for line in summary:
+            logger.info(line)
+
+    def _diagnose_service(self, service: str, problems: list[str], say: Callable[[str], None]) -> bool:
+        """Состояние и лог одного сервиса compose. Возвращает «запущен и не падает»."""
+        # По метке compose, а не «docker compose ps»: воркер и планировщик живут в
+        # профиле worker, и compose без --profile их просто не видит.
+        code, out = self.run(
+            ("docker", "ps", "-a", "-q", "--filter", f"label=com.docker.compose.service={service}"),
+            self.config.deploy_path,
+        )
+        container = out.strip().splitlines()[0].strip() if code == 0 and out.strip() else ""
+        if not container:
+            problems.append(f"Контейнера {service} нет — сервис не создан или удалён")
+            say("контейнера нет")
+            return False
+        code, out = self.run(
+            (
+                "docker", "inspect", "-f",
+                "{{.State.Status}}|{{.State.Restarting}}|{{.State.ExitCode}}|{{.RestartCount}}"
+                "|{{.State.OOMKilled}}|{{.State.StartedAt}}|{{.State.Error}}",
+                container,
+            ),
+            self.config.deploy_path,
+        )
+        fields = out.strip().split("|") if code == 0 else []
+        if len(fields) < 7:
+            say(f"docker inspect → {code}: {out.strip()[-500:]}")
+            return False
+        status, restarting, exit_code, restarts, oom, started, error = fields[:7]
+        restarts_n = int(restarts) if restarts.isdigit() else 0
+        uptime = _seconds_since(started)
+        say(
+            f"состояние: {status}, код выхода: {exit_code}, перезапусков: {restarts_n}, "
+            f"запущен: {started[:19].replace('T', ' ')} UTC" + (f", ошибка docker: {error}" if error else "")
+        )
+        looping = restarting == "true" or (restarts_n > 0 and uptime is not None and uptime < _FRESH_START_SECONDS)
+        broken = status != "running" or looping
+        if looping:
+            problems.append(
+                f"{service} падает и перезапускается по кругу (перезапусков: {restarts_n}, код выхода {exit_code})"
+            )
+        elif status != "running":
+            problems.append(f"{service} не запущен (состояние {status}, код выхода {exit_code})")
+        if oom == "true":
+            problems.append(f"{service} убит из-за нехватки памяти (OOM)")
+
+        code, logs = self.run(("docker", "logs", "--tail", "300", container), self.config.deploy_path)
+        lines = [line for line in logs.splitlines() if line.strip()]
+        if broken:
+            say("последние строки лога:")
+            say("\n".join(lines[-60:]) or "(лог пуст)")
+            reason = _last_error(lines)
+            if reason:
+                problems.append(f"{service}: последняя ошибка в логе — {reason}")
+        else:
+            errors = [line for line in lines if _ERROR_LINE_RE.search(line)]
+            if errors:
+                say(f"строки с ошибками в последних 300 строках лога ({len(errors)}), последние:")
+                say("\n".join(errors[-15:]))
+            else:
+                say("в последних 300 строках лога ошибок нет")
+            say("хвост лога:")
+            say("\n".join(lines[-10:]) or "(лог пуст)")
+        return not broken
 
     def _do_clean_path(self, params: dict) -> None:
         target = resolve_clean_path(params.get("path"), self.config.clean_paths, self.config.deploy_path)
@@ -580,6 +731,50 @@ def _extract(archive: Path, dest: Path, items: Sequence[str], *, strip_root: boo
                 shutil.copyfileobj(source, out)
 
 
+def _seconds_since(stamp: str) -> float | None:
+    """Секунд с момента из docker inspect (``2026-12-02T11:55:50.661930211Z``)."""
+    try:
+        moment = datetime.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return (datetime.now(timezone.utc) - moment).total_seconds()
+
+
+def _last_error(lines: Sequence[str]) -> str:
+    """Самая информативная строка ошибки: последняя строка вида «XxxError: …»."""
+    for line in reversed(lines):
+        text = line.strip()
+        if re.match(r"^[\w.]+(Error|Exception|Exit)\b.*:", text) or text.startswith(("CRITICAL", "FATAL")):
+            return text[:300]
+    for line in reversed(lines):
+        if _ERROR_LINE_RE.search(line):
+            return line.strip()[:300]
+    return ""
+
+
+def _app_problems(report: str) -> list[str]:
+    """Пункты «ИТОГ» из отчёта приложения (cbmail.diagnostics)."""
+    out = []
+    for line in report.splitlines():
+        if not line.strip():
+            break
+        match = re.match(r"^\s+\d+\.\s+(.*)$", line)
+        if match:
+            out.append(match.group(1))
+    return out
+
+
+def fit_log(text: str, limit: int) -> str:
+    """Уложить журнал в предел, сохранив начало (там ИТОГ) и конец."""
+    if len(text) <= limit:
+        return text
+    marker = "\n…[вырезано {} символов]…\n"
+    keep = limit - len(marker) - 10
+    head = keep * 2 // 3
+    tail = keep - head
+    return text[:head] + marker.format(len(text) - head - tail) + text[-tail:]
+
+
 _VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
 
 
@@ -642,16 +837,21 @@ def poll_once(config: AgentConfig, state: AgentState, post: Callable[[AgentConfi
             job_id = str(_unverified_id(envelope))
             log, status = f"задание отклонено: {exc}", "rejected"
             logger.warning(log)
-        post(
-            config,
-            "/api/mailer-fleet/agent/report",
-            {
-                "job_id": job_id,
-                "status": status,
-                "log": log[-8000:],
-                "version": installed_version(config.deploy_path),
-            },
-        )
+        report = {
+            "job_id": job_id,
+            "status": status,
+            "log": fit_log(log, REPORT_LOG_LIMIT),
+            "version": installed_version(config.deploy_path),
+        }
+        try:
+            post(config, "/api/mailer-fleet/agent/report", report)
+        except urllib.error.HTTPError as exc:
+            # Gravity старой версии не принимает длинный журнал (400) — шлём
+            # сокращённый, иначе задание навсегда осталось бы «в работе».
+            if exc.code != 400 or len(report["log"]) <= REPORT_LOG_FALLBACK:
+                raise
+            report["log"] = fit_log(log, REPORT_LOG_FALLBACK)
+            post(config, "/api/mailer-fleet/agent/report", report)
     return handled
 
 

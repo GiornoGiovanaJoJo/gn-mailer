@@ -29,6 +29,15 @@ jobs:
           sshpass -e ssh -p "$PORT" -o StrictHostKeyChecking=no \
             "$USER@$HOST" DEPLOY_PATH="$DEPLOY_PATH" bash -s <<'REMOTE'
           set -e
+          echo "=== контейнеры ==="
+          docker ps -a --format '{{.Names}}\t{{.Status}}\t{{.Image}}' || true
+          for c in cbmail-worker cbmail-scheduler cbmail-web; do
+            echo ""
+            echo "=== $c: состояние ==="
+            docker inspect -f 'running={{.State.Running}} restarting={{.State.Restarting}} exit={{.State.ExitCode}} restarts={{.RestartCount}} started={{.State.StartedAt}} finished={{.State.FinishedAt}} err={{.State.Error}}' "$c" || true
+            echo "=== $c: последние строки лога ==="
+            docker logs --tail 80 "$c" 2>&1 || true
+          done
           PSQL="docker exec cb-mail-db psql -U admin -d db_admin -tAc"
           echo "=== combine_body в работающем образе (1 = новый код) ==="
           docker exec cbmail-web sh -c "grep -c 'def combine_body' /app/cbmail/domain/composer.py" || true
